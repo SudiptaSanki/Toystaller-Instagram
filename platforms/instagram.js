@@ -2,41 +2,91 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
 
 (function() {
     // ============================================================
-    // Instagram Section Route Map (v6.1)
+    // Instagram Section Route Map (v2.0)
     // ============================================================
     //
-    // URL Pattern                                    → Section
-    // ──────────────────────────────────────────────────────────────
-    // [Any URL when dialog open]                     → modal
-    // /                                              → feed
-    // /reels/ or /reel/<id>/                         → reels
-    // /stories/<username>/<id>/                      → stories
-    // /direct/ or /direct/inbox/ or /direct/t/<id>/  → direct
-    // /explore/ or /explore/tags/<tag>/               → explore
-    // /p/<shortcode>/ or /tv/<id>/                   → post_standalone
-    // /<username>/                                   → profile_posts  (default grid)
-    // /<username>/reels/                             → profile_reels
-    // /<username>/tagged/                            → profile_tagged
-    // /<username>/saved/                             → profile_saved
-    // /<username>/reposts/                           → profile_reposts
-    // /<username>/channels/                          → profile_channels
-    // /<username>/followers/ or /following/           → profile_social
-    // /accounts/*, /nametag/, /session/login/        → settings (ignored)
+    // URL Pattern                                    -> Section
+    // --------------------------------------------------------------
+    // [Any URL when dialog open]                     -> modal
+    // /                                              -> feed
+    // /reels/ or /reel/<id>/                         -> reels
+    // /stories/<username>/<id>/                      -> stories
+    // /direct/ or /direct/inbox/ or /direct/t/<id>/  -> direct
+    // /explore/ or /explore/tags/<tag>/              -> explore
+    // /p/<shortcode>/ or /tv/<id>/                   -> post_standalone
+    // /<username>/                                   -> profile_posts
+    // /<username>/reels/                             -> profile_reels
+    // /<username>/tagged/                            -> profile_tagged
+    // /<username>/saved/                             -> profile_saved
+    // /<username>/reposts/                           -> profile_reposts
+    // /<username>/channels/                          -> profile_channels
+    // /<username>/followers/ or /following/          -> profile_social
+    // /accounts/*, /nametag/, /session/login/        -> settings (ignored)
     // ============================================================
+
+    let activeReelCache = { timestamp: 0, video: null };
 
     const instagramPlatform = {
         name: 'instagram',
-        version: 'v6.1',
-        specialization: 'Per-page Instagram media extraction — Profile Posts, Profile Reels, Tagged, Reposts, Saved, Feed, Reels Player, Stories, DMs, Explore, Post Modals, and Standalone Posts.',
+        version: 'v2.0',
+        specialization: 'Per-page Instagram media extraction and embedded viewer for Profile Grids, Reels, Stories, Feed, DMs, Explore, Modals, and Standalone Posts.',
+
+        // --- Shared Modal Helper ---
+        getVisibleLargeDialogs() {
+            const dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"]');
+            const visible = [];
+            for (const d of dialogs) {
+                if (!d.isConnected) continue;
+                const style = window.getComputedStyle(d);
+                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+                const rect = d.getBoundingClientRect();
+                if (rect.width > window.innerWidth * 0.4 && rect.height > window.innerHeight * 0.4) {
+                    visible.push(d);
+                }
+            }
+            return visible;
+        },
+
+        // --- Active Reel Picker (single centered video only) ---
+        getActiveReelVideo() {
+            const now = Date.now();
+            if (now - activeReelCache.timestamp < 50 && activeReelCache.video && activeReelCache.video.isConnected) {
+                return activeReelCache.video;
+            }
+
+            const videos = document.querySelectorAll('video');
+            const viewportCenterY = window.innerHeight / 2;
+            let bestVideo = null;
+            let bestDistance = Infinity;
+
+            for (const v of videos) {
+                if (!v.isConnected) continue;
+                const rect = v.getBoundingClientRect();
+                if (rect.width < 180 || rect.height < 250) continue;
+
+                const visTop = Math.max(rect.top, 0);
+                const visBottom = Math.min(rect.bottom, window.innerHeight);
+                const visHeight = Math.max(0, visBottom - visTop);
+                if (visHeight < rect.height * 0.35) continue;
+
+                const centerY = rect.top + rect.height / 2;
+                const dist = Math.abs(centerY - viewportCenterY);
+                if (dist < bestDistance) {
+                    bestDistance = dist;
+                    bestVideo = v;
+                }
+            }
+
+            activeReelCache = { timestamp: now, video: bestVideo };
+            return bestVideo;
+        },
 
         // --- Route & Section Detection ---
         getSection() {
             const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
 
-            // 1. Modal always takes priority (post/reel opened as dialog overlay)
             if (this.hasActiveModal()) return 'modal';
 
-            // 2. Top-level fixed routes
             if (path === '/' || path === '') return 'feed';
             if (path.startsWith('/reels') || path.startsWith('/reel/')) return 'reels';
             if (path.startsWith('/stories/')) return 'stories';
@@ -44,7 +94,6 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
             if (path.startsWith('/explore/')) return 'explore';
             if (path.startsWith('/p/') || path.startsWith('/tv/')) return 'post_standalone';
 
-            // 3. Settings / non-media pages — skip entirely
             if (path.startsWith('/accounts/') || path.startsWith('/nametag') ||
                 path.startsWith('/session/') || path.startsWith('/emails/') ||
                 path.startsWith('/legal/') || path.startsWith('/about/') ||
@@ -52,47 +101,43 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
                 return 'settings';
             }
 
-            // 4. Profile sub-pages: /<username>/<tab>/
-            //    Extract the second segment after the username
             const segments = path.split('/').filter(Boolean);
             if (segments.length >= 2) {
                 const tab = segments[1];
-                if (tab === 'reels')     return 'profile_reels';
-                if (tab === 'tagged')    return 'profile_tagged';
-                if (tab === 'saved')     return 'profile_saved';
-                if (tab === 'reposts')   return 'profile_reposts';
-                if (tab === 'channels')  return 'profile_channels';
-                if (tab === 'followers' || tab === 'following' || tab === 'mutualfollowers')
+                if (tab === 'reels')    return 'profile_reels';
+                if (tab === 'tagged')   return 'profile_tagged';
+                if (tab === 'saved')    return 'profile_saved';
+                if (tab === 'reposts')  return 'profile_reposts';
+                if (tab === 'channels') return 'profile_channels';
+                if (tab === 'followers' || tab === 'following' || tab === 'mutualfollowers') {
                     return 'profile_social';
-                if (tab === 'guides')    return 'profile_guides';
+                }
+                if (tab === 'guides')   return 'profile_guides';
             }
 
-            // 5. Default: /<username>/ — main profile posts grid
             return 'profile_posts';
         },
 
-        // Helper: Is this a profile-type page (any tab)?
         isProfileSection(section) {
             return section && section.startsWith('profile_');
         },
 
-        // Helper: Is this a grid-based profile tab (posts, reels, tagged, reposts, saved)?
         isProfileGridSection(section) {
             return ['profile_posts', 'profile_reels', 'profile_tagged', 'profile_reposts', 'profile_saved'].includes(section);
         },
 
         // --- Corner Placement Config Per Section ---
-        getPlatformConfig(path) {
+        getPlatformConfig() {
             const section = this.getSection();
 
             if (section === 'modal') {
                 return { preferredCorners: ['top-left', 'bottom-left', 'top-right'], padding: 14 };
             }
             if (section === 'reels') {
-                return { preferredCorners: ['top-left', 'bottom-left'], padding: 16 };
+                return { preferredCorners: ['top-left'], padding: 14, lockCorner: true };
             }
             if (section === 'stories') {
-                return { preferredCorners: ['top-left', 'top-left'], padding: 16, topOffset: 48 };
+                return { preferredCorners: ['top-left'], padding: 16, topOffset: 48, lockCorner: true };
             }
             if (section === 'direct') {
                 return { preferredCorners: ['top-left', 'top-right'], padding: 8 };
@@ -103,41 +148,25 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
             if (section === 'post_standalone') {
                 return { preferredCorners: ['top-left', 'bottom-left', 'top-right'], padding: 12 };
             }
-            // All profile grid tabs
             if (this.isProfileGridSection(section)) {
                 return { preferredCorners: ['top-right', 'top-left', 'bottom-right'], padding: 8 };
             }
-            // profile_social, profile_channels, profile_guides, settings
             return { preferredCorners: ['top-left', 'bottom-left', 'top-right'], padding: 12 };
         },
 
         // --- Modal Detection ---
         hasActiveModal() {
-            const dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"]');
-            for (const d of dialogs) {
-                if (d.isConnected) {
-                    const style = window.getComputedStyle(d);
-                    if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
-                        const rect = d.getBoundingClientRect();
-                        // A post modal usually covers most of the screen
-                        if (rect.width > window.innerWidth * 0.4 && rect.height > window.innerHeight * 0.4) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
+            return this.getVisibleLargeDialogs().length > 0;
         },
 
         getActiveModal() {
-            return document.querySelector('[role="dialog"], [aria-modal="true"]');
+            const dialogs = this.getVisibleLargeDialogs();
+            return dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
         },
 
         isInsideModal(media) {
             if (!media) return false;
-            const modal = media.closest('[role="dialog"], [aria-modal="true"]');
-            if (modal) return true;
-            const dialogs = document.querySelectorAll('[role="dialog"], [aria-modal="true"]');
+            const dialogs = this.getVisibleLargeDialogs();
             for (const d of dialogs) {
                 if (d.contains(media)) return true;
             }
@@ -145,12 +174,41 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
         },
 
         getHoverHost(media) {
+            if (!media) return null;
+            const section = this.getSection();
+            const mediaRect = media.getBoundingClientRect();
+
+            // On Reels, walk up at most 5 parents matching the video frame closely
+            // so we never bind hover to the full-viewport snap-scroll container.
+            if (section === 'reels') {
+                if (mediaRect.width === 0 || mediaRect.height === 0) return media;
+                let host = media;
+                let node = media.parentElement;
+                for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+                    const rect = node.getBoundingClientRect();
+                    if (rect.width < 40 || rect.height < 40) break;
+                    const wRatio = rect.width / mediaRect.width;
+                    const hRatio = rect.height / mediaRect.height;
+                    if (wRatio >= 0.85 && wRatio <= 1.25 && hRatio >= 0.85 && hRatio <= 1.25) {
+                        host = node;
+                    } else {
+                        break;
+                    }
+                }
+                return host;
+            }
+
             const aagv = media.closest('div._aagv');
             if (aagv) return aagv;
-            
+
             const li = media.closest('li');
-            if (li) return li;
-            
+            if (li && mediaRect.width > 0 && mediaRect.height > 0) {
+                const liRect = li.getBoundingClientRect();
+                if (liRect.width <= mediaRect.width * 1.6 && liRect.height <= mediaRect.height * 1.6) {
+                    return li;
+                }
+            }
+
             return null;
         },
 
@@ -164,262 +222,123 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
 
             const section = this.getSection();
 
-            // ==========================================
-            // SETTINGS / SOCIAL pages — no media to extract
-            // ==========================================
             if (section === 'settings' || section === 'profile_social' || section === 'profile_guides') {
                 return true;
             }
 
-            // ==========================================
-            // MODAL STATE (Post/Reel open in dialog)
-            // ==========================================
             if (section === 'modal') {
                 if (!this.isInsideModal(media)) return true;
 
-                // Inside modal: Exclude avatars and small UI elements
                 if (rect.width < 90 || rect.height < 90) return true;
                 if (naturalW < 90 || naturalH < 90) return true;
 
-                // Exclude avatars inside comments list
                 const inComments = media.closest('ul:not([class*="carousel" i]), [aria-label*="comment" i], [role="log"]');
                 if (inComments) {
                     const isCarouselSlide = media.closest('li[tabindex], li[class*="carousel" i], ul > li:only-child');
                     if (!isCarouselSlide && rect.width < 200) return true;
                 }
 
-                // Carousel check removed: overlay_manager.js handles clipping and IntersectionObserver natively.
-
                 const role = (media.getAttribute('role') || '').toLowerCase();
-                if (role === 'presentation' || role === 'none') {
-                    if (rect.width < 150) return true;
+                if ((role === 'presentation' || role === 'none') && rect.width < 150) {
+                    return true;
                 }
 
                 return false;
             }
 
-            // ==========================================
-            // PROFILE POSTS GRID (/<username>/)
-            // ==========================================
             if (section === 'profile_posts') {
-                // Header profile picture
                 const isHeaderAvatar = media.closest('header');
                 if (isHeaderAvatar) {
-                    if (rect.width < 60 || naturalW < 60) return true;
-                    return false; // Profile picture is downloadable
+                    return rect.width < 60 || naturalW < 60;
                 }
-
-                // Exclude story highlights circles
-                const isHighlight = media.closest('[role="menu"], [aria-label*="highlight" i]');
-                if (isHighlight) return true;
-
-                // Grid post tiles
-                const isGridPost = media.closest('a[href^="/p/"], a[href^="/reel/"], article');
-                if (isGridPost) {
-                    if (rect.width < 80 || rect.height < 80) return true;
-                    return false;
+                if (media.closest('[role="menu"], [aria-label*="highlight" i]')) return true;
+                if (media.closest('a[href^="/p/"], a[href^="/reel/"], article')) {
+                    return rect.width < 80 || rect.height < 80;
                 }
-
-                if (rect.width < 120 || rect.height < 120) return true;
-                return false;
+                return rect.width < 120 || rect.height < 120;
             }
 
-            // ==========================================
-            // PROFILE REELS TAB (/<username>/reels/)
-            // ==========================================
             if (section === 'profile_reels') {
-                // Header profile picture
                 const isHeaderAvatar = media.closest('header');
                 if (isHeaderAvatar) {
-                    if (rect.width < 60 || naturalW < 60) return true;
-                    return false;
+                    return rect.width < 60 || naturalW < 60;
                 }
-
-                // Exclude story highlights
-                const isHighlight = media.closest('[role="menu"], [aria-label*="highlight" i]');
-                if (isHighlight) return true;
-
-                // Reel thumbnail tiles in the grid — typically <video poster> or cover <img>
-                const isReelTile = media.closest('a[href^="/reel/"], a[href^="/p/"], article');
-                if (isReelTile) {
-                    if (rect.width < 80 || rect.height < 80) return true;
-                    return false;
+                if (media.closest('[role="menu"], [aria-label*="highlight" i]')) return true;
+                if (media.closest('a[href^="/reel/"], a[href^="/p/"], article')) {
+                    return rect.width < 80 || rect.height < 80;
                 }
-
-                // Videos playing inline in the grid (hover previews)
                 if (tagName === 'video') {
-                    if (rect.width < 80 || rect.height < 80) return true;
-                    return false;
+                    return rect.width < 80 || rect.height < 80;
                 }
-
-                if (rect.width < 120 || rect.height < 120) return true;
-                return false;
+                return rect.width < 120 || rect.height < 120;
             }
 
-            // ==========================================
-            // PROFILE TAGGED TAB (/<username>/tagged/)
-            // ==========================================
-            if (section === 'profile_tagged') {
-                // Header avatar
+            if (section === 'profile_tagged' || section === 'profile_reposts') {
                 const isHeaderAvatar = media.closest('header');
                 if (isHeaderAvatar) {
-                    if (rect.width < 60 || naturalW < 60) return true;
-                    return false;
+                    return rect.width < 60 || naturalW < 60;
                 }
-
-                // Highlights
-                const isHighlight = media.closest('[role="menu"], [aria-label*="highlight" i]');
-                if (isHighlight) return true;
-
-                // Tagged photo grid tiles
-                const isGridPost = media.closest('a[href^="/p/"], a[href^="/reel/"], article');
-                if (isGridPost) {
-                    if (rect.width < 80 || rect.height < 80) return true;
-                    return false;
+                if (media.closest('[role="menu"], [aria-label*="highlight" i]')) return true;
+                if (media.closest('a[href^="/p/"], a[href^="/reel/"], article')) {
+                    return rect.width < 80 || rect.height < 80;
                 }
-
-                if (rect.width < 120 || rect.height < 120) return true;
-                return false;
+                return rect.width < 120 || rect.height < 120;
             }
 
-            // ==========================================
-            // PROFILE REPOSTS TAB (/<username>/reposts/)
-            // ==========================================
-            if (section === 'profile_reposts') {
-                const isHeaderAvatar = media.closest('header');
-                if (isHeaderAvatar) {
-                    if (rect.width < 60 || naturalW < 60) return true;
-                    return false;
-                }
-
-                const isHighlight = media.closest('[role="menu"], [aria-label*="highlight" i]');
-                if (isHighlight) return true;
-
-                const isGridPost = media.closest('a[href^="/p/"], a[href^="/reel/"], article');
-                if (isGridPost) {
-                    if (rect.width < 80 || rect.height < 80) return true;
-                    return false;
-                }
-
-                if (rect.width < 120 || rect.height < 120) return true;
-                return false;
-            }
-
-            // ==========================================
-            // PROFILE SAVED TAB (/<username>/saved/)
-            // ==========================================
             if (section === 'profile_saved') {
                 const isHeaderAvatar = media.closest('header');
                 if (isHeaderAvatar) {
-                    if (rect.width < 60 || naturalW < 60) return true;
-                    return false;
+                    return rect.width < 60 || naturalW < 60;
                 }
-
-                const isHighlight = media.closest('[role="menu"], [aria-label*="highlight" i]');
-                if (isHighlight) return true;
-
-                // Saved collections may show collection cover images
-                const isGridPost = media.closest('a[href^="/p/"], a[href^="/reel/"], a[href*="/saved/"], article');
-                if (isGridPost) {
-                    if (rect.width < 80 || rect.height < 80) return true;
-                    return false;
+                if (media.closest('[role="menu"], [aria-label*="highlight" i]')) return true;
+                if (media.closest('a[href^="/p/"], a[href^="/reel/"], a[href*="/saved/"], article')) {
+                    return rect.width < 80 || rect.height < 80;
                 }
-
-                if (rect.width < 120 || rect.height < 120) return true;
-                return false;
+                return rect.width < 120 || rect.height < 120;
             }
 
-            // ==========================================
-            // PROFILE CHANNELS TAB (/<username>/channels/)
-            // ==========================================
             if (section === 'profile_channels') {
                 const isHeaderAvatar = media.closest('header');
                 if (isHeaderAvatar) {
-                    if (rect.width < 60 || naturalW < 60) return true;
-                    return false;
+                    return rect.width < 60 || naturalW < 60;
                 }
-
-                // Channel broadcast media
                 if (rect.width < 150 || rect.height < 120) return true;
-
-                // Exclude small circular avatars
                 const style = window.getComputedStyle(media);
-                if (style.borderRadius && (style.borderRadius.includes('50%') || parseInt(style.borderRadius) > 30)) {
+                if (style.borderRadius && (style.borderRadius.includes('50%') || parseInt(style.borderRadius, 10) > 30)) {
                     if (rect.width < 80) return true;
                 }
-
                 return false;
             }
 
-            // ==========================================
-            // REELS PAGE (/reels/, /reel/<id>/)
-            // ==========================================
+            // REELS PAGE (/reels/, /reel/<id>/): strictly one overlay on the active centered video
             if (section === 'reels') {
-                if (tagName === 'video') {
-                    // Only target the main vertical reel video currently visible in viewport
-                    const inViewport = rect.top < window.innerHeight * 0.8 && rect.bottom > window.innerHeight * 0.2;
-                    if (!inViewport) return true;
-                    if (rect.height < 300) return true;
-                    return false;
-                }
-                // Thumbnails in reels page (suggested side reels) are excluded
-                if (rect.width < 250) return true;
-                return false;
+                if (tagName !== 'video') return true;
+                return media !== this.getActiveReelVideo();
             }
 
-            // ==========================================
-            // FEED HOME PAGE (/)
-            // ==========================================
             if (section === 'feed') {
-                // Exclude stories tray at top
-                const inStoriesTray = media.closest('[role="menu"], [aria-label*="stories" i], header');
-                if (inStoriesTray) return true;
-
-                // Exclude post author avatar
+                if (media.closest('[role="menu"], [aria-label*="stories" i], header')) return true;
                 if (rect.width < 80 || rect.height < 80) return true;
-
-                // Main post in feed
-                const inFeedPost = media.closest('article');
-                if (inFeedPost) {
-                    if (rect.width < 150) return true;
-                    return false;
+                if (media.closest('article')) {
+                    return rect.width < 150;
                 }
-
-                if (rect.width < 150 || rect.height < 150) return true;
-                return false;
+                return rect.width < 150 || rect.height < 150;
             }
 
-            // ==========================================
-            // STANDALONE POST PAGE (/p/<shortcode>/)
-            // ==========================================
             if (section === 'post_standalone') {
-                // Post author avatar
                 if (rect.width < 80 || rect.height < 80) return true;
                 if (naturalW < 80 || naturalH < 80) return true;
-
-                // Comment section avatars
                 const inComments = media.closest('ul:not([class*="carousel" i]), [aria-label*="comment" i], [role="log"]');
                 if (inComments) {
                     const isCarouselSlide = media.closest('li[tabindex], li[class*="carousel" i], ul > li:only-child');
                     if (!isCarouselSlide && rect.width < 200) return true;
                 }
-
-                // Carousel check removed: overlay_manager.js handles clipping and IntersectionObserver natively.
-
-                // Suggested posts below — still downloadable if large enough
-                const inArticle = media.closest('article');
-                if (inArticle) {
-                    if (rect.width < 150) return true;
-                    return false;
+                if (media.closest('article')) {
+                    return rect.width < 150;
                 }
-
-                if (rect.width < 150 || rect.height < 150) return true;
-                return false;
+                return rect.width < 150 || rect.height < 150;
             }
 
-            // ==========================================
-            // STORIES PAGE (/stories/)
-            // ==========================================
             if (section === 'stories') {
                 const screenCenterX = window.innerWidth / 2;
                 const isCentered = rect.left <= screenCenterX && rect.right >= screenCenterX;
@@ -428,43 +347,22 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
                 return false;
             }
 
-            // ==========================================
-            // DIRECT MESSAGES (/direct/)
-            // ==========================================
             if (section === 'direct') {
                 if (rect.width < 150 || rect.height < 120) return true;
-
-                // Exclude contact list avatars in sidebar
-                const inNav = media.closest('[role="list"], [role="listbox"], [role="navigation"]');
-                if (inNav) return true;
-
-                // Exclude circular profile pictures in chat
+                if (media.closest('[role="list"], [role="listbox"], [role="navigation"]')) return true;
                 const style = window.getComputedStyle(media);
-                if (style.borderRadius && (style.borderRadius.includes('50%') || parseInt(style.borderRadius) > 30)) return true;
-
+                if (style.borderRadius && (style.borderRadius.includes('50%') || parseInt(style.borderRadius, 10) > 30)) return true;
                 return false;
             }
 
-            // ==========================================
-            // EXPLORE PAGE (/explore/)
-            // ==========================================
             if (section === 'explore') {
-                // Explore grid has a mosaic of images/videos of varying sizes
                 if (rect.width < 80 || rect.height < 80) return true;
-
-                const isGridItem = media.closest('a[href^="/p/"], a[href^="/reel/"], article');
-                if (isGridItem) {
-                    return false; // All explore grid items are downloadable
+                if (media.closest('a[href^="/p/"], a[href^="/reel/"], article')) {
+                    return false;
                 }
-
-                // Avatars and other small elements
-                if (rect.width < 120 || rect.height < 120) return true;
-                return false;
+                return rect.width < 120 || rect.height < 120;
             }
 
-            // ==========================================
-            // DEFAULT FALLBACK
-            // ==========================================
             if (naturalW >= 150 && naturalH >= 150 && rect.width >= 100 && rect.height >= 100) return false;
             return true;
         },
@@ -472,21 +370,17 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
         // --- Button Scale Per Section ---
         getButtonScale(media) {
             const section = this.getSection();
-            if (section === 'modal')          return 1.0;
-            if (section === 'reels')          return 1.0;
+            if (section === 'modal')           return 1.0;
+            if (section === 'reels')           return 1.0;
             if (section === 'post_standalone') return 1.0;
-            if (section === 'stories')        return 1.0;
-            if (section === 'direct')         return 0.85;
-            if (section === 'explore')        return 0.85;
+            if (section === 'stories')         return 1.0;
+            if (section === 'direct')          return 0.85;
+            if (section === 'explore')         return 0.85;
 
-            // Profile tabs
             if (this.isProfileSection(section)) {
-                const isHeaderAvatar = media.closest('header');
-                if (isHeaderAvatar) return 0.85;
-                return 0.9; // Clearly visible buttons inside grid tiles
+                return media.closest('header') ? 0.85 : 0.9;
             }
 
-            // Dynamic scaling based on media size
             const rect = media.getBoundingClientRect();
             const minSide = Math.min(rect.width, rect.height);
             if (minSide < 180) return 0.75;
@@ -503,14 +397,14 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
             return lower.includes('//www.instagram.com') || lower.includes('//instagram.com');
         },
 
-        shouldSkipReactValue(val, key, isVideoContext) {
-            const lowerVal = val.toLowerCase();
+        shouldSkipReactValue(val) {
+            const lowerVal = (val || '').toLowerCase();
             return lowerVal.includes('//www.instagram.com') || lowerVal.includes('//instagram.com');
         },
 
         looksLikeReactImage(val, key) {
-            const lowerVal = val.toLowerCase();
-            const lowerKey = key.toLowerCase();
+            const lowerVal = (val || '').toLowerCase();
+            const lowerKey = (key || '').toLowerCase();
             return (
                 lowerKey.includes('image') ||
                 lowerKey.includes('thumbnail') ||
@@ -525,8 +419,8 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
             );
         },
 
-        looksLikeReactVideo(val, key) {
-            const lowerVal = val.toLowerCase();
+        looksLikeReactVideo(val) {
+            const lowerVal = (val || '').toLowerCase();
             return (lowerVal.includes('cdninstagram.com') && lowerVal.includes('video')) || lowerVal.includes('.mp4');
         },
 
@@ -585,15 +479,17 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
             return null;
         },
 
-        filterBackgroundUrls(candidates, isVideo) {
-            return candidates.filter(u => {
-                const lower = u.toLowerCase();
-                if (lower.includes('/image/') || lower.includes('.jpg') || lower.includes('.png') || lower.includes('.webp')) return false;
-                return lower.includes('cdninstagram.com') || lower.includes('.mp4');
+        filterBackgroundUrls(candidates) {
+            return (candidates || []).filter(u => {
+                const lower = (u || '').toLowerCase();
+                if (lower.includes('/image/') || lower.includes('.jpg') || lower.includes('.jpeg') || lower.includes('.png') || lower.includes('.webp')) {
+                    return false;
+                }
+                return lower.includes('cdninstagram.com') || lower.includes('fbcdn.net') || lower.includes('.mp4');
             });
         },
 
-        extractVideoUrlFromDOM(el) {
+        extractVideoUrlFromDOM() {
             return null;
         }
     };

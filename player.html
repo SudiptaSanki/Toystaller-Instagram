@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Toystaller: Instagram Edition Viewer</title>
+  <link rel="icon" type="image/png" href="Toystaller_logo.png">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background-color: #0b0c0f;
+      color: #e4e6eb;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      overflow-x: hidden;
+    }
+    body {
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Top Header */
+    .header {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 56px;
+      background: rgba(18, 19, 23, 0.96);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 20px;
+      z-index: 100;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      color: #fff;
+      flex-shrink: 0;
+    }
+    .brand-logo {
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      object-fit: cover;
+    }
+    .brand-badge {
+      background: #e1306c;
+      color: #fff;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 4px;
+      letter-spacing: 0.2px;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+    }
+    .actions::-webkit-scrollbar { display: none; }
+    .divider {
+      width: 1px;
+      height: 22px;
+      background: rgba(255, 255, 255, 0.12);
+      margin: 0 2px;
+      flex-shrink: 0;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+      text-decoration: none;
+      white-space: nowrap;
+      flex-shrink: 0;
+      user-select: none;
+      font-family: inherit;
+    }
+    .btn svg {
+      flex-shrink: 0;
+    }
+    .btn-primary {
+      background: #e1306c;
+      color: #fff;
+    }
+    .btn-primary:hover {
+      background: #c8255d;
+    }
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: #e4e6eb;
+      border-color: rgba(255, 255, 255, 0.08);
+    }
+    .btn-secondary:hover {
+      background: rgba(255, 255, 255, 0.15);
+    }
+    .btn-accent-outline {
+      background: rgba(225, 48, 108, 0.14);
+      color: #ff8fb3;
+      border-color: rgba(225, 48, 108, 0.35);
+    }
+    .btn-accent-outline:hover {
+      background: rgba(225, 48, 108, 0.25);
+      color: #fff;
+    }
+    .btn-angle {
+      width: 54px;
+      padding: 7px 0;
+      justify-content: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Main Workspace */
+    .player-workspace {
+      margin-top: 56px;
+      padding: 16px 20px 20px;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      min-height: calc(100vh - 56px);
+    }
+
+    /* Stage (also the fullscreen target so rotation & horizontal controls persist in fullscreen) */
+    .player-stage {
+      position: relative;
+      width: min(94vw, 1440px);
+      height: calc(100vh - 132px);
+      min-height: 360px;
+      background: #000;
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      user-select: none;
+    }
+    .player-stage:fullscreen,
+    .player-stage:-webkit-full-screen {
+      width: 100vw;
+      height: 100vh;
+      max-width: none;
+      max-height: none;
+      border-radius: 0;
+      border: none;
+      background: #000;
+    }
+
+    #videoPlayer,
+    #imageViewer {
+      display: block;
+      transform-origin: center center;
+      transition: transform 0.2s ease;
+      background: #000;
+      outline: none;
+    }
+    #imageViewer {
+      cursor: zoom-in;
+      image-rendering: auto;
+    }
+    #imageViewer.is-zoomed {
+      cursor: zoom-out;
+    }
+    #videoPlayer.no-transition,
+    #imageViewer.no-transition {
+      transition: none;
+    }
+
+    /* Unmute banner (shown only when browser blocks autoplay with sound) */
+    .unmute-banner {
+      position: absolute;
+      bottom: 72px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(225, 48, 108, 0.94);
+      color: #fff;
+      padding: 9px 18px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      z-index: 35;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+    .unmute-banner:hover {
+      background: #c8255d;
+    }
+
+    /* Upright Horizontal Control Bar (never rotates with the video) */
+    .controls-bar {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      z-index: 30;
+      padding: 28px 16px 12px;
+      background: linear-gradient(to top, rgba(0, 0, 0, 0.88) 0%, rgba(0, 0, 0, 0.5) 55%, rgba(0, 0, 0, 0) 100%);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      opacity: 1;
+      transition: opacity 0.22s ease;
+    }
+    .controls-bar.controls-hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+    .player-stage.cursor-hidden {
+      cursor: none;
+    }
+
+    /* Seek Bar */
+    .seek-row {
+      display: flex;
+      align-items: center;
+      width: 100%;
+    }
+    .seek-bar {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.25);
+      outline: none;
+      cursor: pointer;
+    }
+    .seek-bar::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: #e1306c;
+      border: 2px solid #fff;
+      cursor: pointer;
+    }
+    .seek-bar::-moz-range-thumb {
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: #e1306c;
+      border: 2px solid #fff;
+      cursor: pointer;
+    }
+
+    .controls-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .controls-left,
+    .controls-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ctrl-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 32px;
+      min-width: 32px;
+      padding: 0 8px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      transition: background-color 0.15s ease;
+    }
+    .ctrl-btn:hover {
+      background: rgba(255, 255, 255, 0.2);
+    }
+    .ctrl-btn-accent {
+      background: rgba(225, 48, 108, 0.28);
+      border-color: rgba(225, 48, 108, 0.55);
+    }
+    .ctrl-btn-accent:hover {
+      background: rgba(225, 48, 108, 0.45);
+    }
+    .ctrl-btn-angle {
+      width: 44px;
+      padding: 0;
+      justify-content: center;
+      font-variant-numeric: tabular-nums;
+    }
+    .volume-bar {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 72px;
+      height: 4px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.28);
+      outline: none;
+      cursor: pointer;
+    }
+    .volume-bar::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: #fff;
+      cursor: pointer;
+    }
+    .volume-bar::-moz-range-thumb {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: #fff;
+      border: none;
+      cursor: pointer;
+    }
+    .time-display {
+      font-size: 12px;
+      color: #d8dbe0;
+      font-variant-numeric: tabular-nums;
+      margin-left: 4px;
+      white-space: nowrap;
+    }
+    .zoom-label {
+      font-size: 12px;
+      color: #d8dbe0;
+      min-width: 44px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Footer Info Bar */
+    .info {
+      font-size: 12.5px;
+      color: #9ba0a8;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      text-align: center;
+    }
+    .info-pill {
+      background: rgba(255, 255, 255, 0.06);
+      padding: 2px 9px;
+      border-radius: 6px;
+      color: #4cd137;
+      font-weight: 600;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .info-pill.rotation-active {
+      color: #ff8fb3;
+      border-color: rgba(225, 48, 108, 0.35);
+      background: rgba(225, 48, 108, 0.12);
+    }
+    .kbd-hint {
+      color: #7c828c;
+      font-size: 12px;
+    }
+
+    /* Error Panel */
+    .error-panel {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      text-align: center;
+      padding: 28px 24px;
+      max-width: 520px;
+      background: rgba(24, 25, 31, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 10px;
+      z-index: 20;
+    }
+    .error-panel h3 {
+      font-size: 16px;
+      color: #fff;
+      font-weight: 600;
+    }
+    .error-panel p {
+      font-size: 13px;
+      color: #a4a8b0;
+      line-height: 1.5;
+    }
+    .error-actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    /* Status Toast */
+    .status-toast {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: #18191e;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: #fff;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      z-index: 200;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    }
+
+    @media (max-width: 920px) {
+      .brand-badge { display: none; }
+      .btn-label-hide-sm { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="Toystaller_logo.png" alt="Toystaller logo" class="brand-logo">
+      <span>Toystaller</span>
+      <span class="brand-badge">Instagram Edition</span>
+    </div>
+
+    <div class="actions">
+      <button id="rotateLeftBtn" class="btn btn-secondary" title="Rotate left 90 degrees (L)">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path></svg>
+        <span class="btn-label-hide-sm">Rotate Left</span>
+      </button>
+      <button id="rotateRightBtn" class="btn btn-secondary" title="Rotate right 90 degrees (R)">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>
+        <span class="btn-label-hide-sm">Rotate Right</span>
+      </button>
+      <button id="resetRotateBtn" class="btn btn-secondary btn-angle" title="Current rotation: 0 degrees">
+        <span id="resetRotateLabel">0°</span>
+      </button>
+      <button id="fullscreenBtn" class="btn btn-secondary" title="Toggle fullscreen (F)">
+        <svg id="fullscreenIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+        <span id="fullscreenLabel" class="btn-label-hide-sm">Fullscreen</span>
+      </button>
+
+      <div class="divider"></div>
+
+      <button id="dlAudioBtn" class="btn btn-secondary" style="display: none;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+        <span class="btn-label-hide-sm">Download Audio</span>
+      </button>
+      <button id="dlBtn" class="btn btn-primary">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+        <span id="dlBtnLabel">Download HD Video</span>
+      </button>
+      <button id="copyBtn" class="btn btn-secondary">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+        <span class="btn-label-hide-sm">Copy Link</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="player-workspace">
+    <div id="playerStage" class="player-stage">
+      <video id="videoPlayer" autoplay playsinline loop style="display: none;"></video>
+      <audio id="audioPlayer" preload="auto" style="display: none;"></audio>
+      <img id="imageViewer" alt="Instagram HD media" style="display: none;">
+
+      <div id="errorPanel" class="error-panel">
+        <h3>Media preview could not load</h3>
+        <p id="errorMessage">Instagram CDN restricted inline playback for this link. You can still download the file or open the direct CDN link.</p>
+        <div class="error-actions">
+          <button id="errorDlBtn" class="btn btn-primary">Download File</button>
+          <a id="errorDirectLink" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">Open Direct Link</a>
+        </div>
+      </div>
+
+      <button id="unmuteBanner" class="unmute-banner" type="button">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+        <span>Click to enable sound</span>
+      </button>
+
+      <!-- Always-upright horizontal controls bar inside the fullscreen stage -->
+      <div id="controlsBar" class="controls-bar">
+        <div id="videoSeekRow" class="seek-row" style="display: none;">
+          <input id="seekBar" class="seek-bar" type="range" min="0" max="1000" value="0" aria-label="Seek video">
+        </div>
+
+        <!-- Video controls -->
+        <div id="videoControlsRow" class="controls-row" style="display: none;">
+          <div class="controls-left">
+            <button id="playPauseBtn" class="ctrl-btn" title="Play or pause (Space)">
+              <svg id="playPauseIcon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+            </button>
+            <button id="muteBtn" class="ctrl-btn" title="Mute or unmute (M)">
+              <svg id="muteIcon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+            </button>
+            <input id="volumeBar" class="volume-bar" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+            <span id="timeDisplay" class="time-display">0:00 / 0:00</span>
+          </div>
+
+          <div class="controls-right">
+            <button id="speedBtn" class="ctrl-btn" title="Change playback speed">1x</button>
+            <button id="stageRotateLeftBtn" class="ctrl-btn" title="Rotate left 90 degrees (L)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path></svg>
+            </button>
+            <button id="stageRotateRightBtn" class="ctrl-btn" title="Rotate right 90 degrees (R)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>
+            </button>
+            <button id="stageResetRotateBtn" class="ctrl-btn ctrl-btn-angle" title="Current rotation: 0 degrees">0°</button>
+            <button id="stageFullscreenBtn" class="ctrl-btn" title="Toggle fullscreen (F)">
+              <svg id="stageFullscreenIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Image controls -->
+        <div id="imageControlsRow" class="controls-row" style="display: none;">
+          <div class="controls-left">
+            <button id="zoomOutBtn" class="ctrl-btn" title="Zoom out">-</button>
+            <span id="zoomLabel" class="zoom-label">Fit</span>
+            <button id="zoomInBtn" class="ctrl-btn" title="Zoom in">+</button>
+          </div>
+
+          <div class="controls-right">
+            <button id="imgRotateLeftBtn" class="ctrl-btn" title="Rotate left 90 degrees (L)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path></svg>
+            </button>
+            <button id="imgRotateRightBtn" class="ctrl-btn" title="Rotate right 90 degrees (R)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>
+            </button>
+            <button id="imgResetRotateBtn" class="ctrl-btn ctrl-btn-angle" title="Current rotation: 0 degrees">0°</button>
+            <button id="imgFullscreenBtn" class="ctrl-btn" title="Toggle fullscreen (F)">
+              <svg id="imgFullscreenIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="info">
+      <span id="resolutionText">Loading media metadata...</span>
+      <span>•</span>
+      <span id="qualityPill" class="info-pill">Original Quality</span>
+      <span>•</span>
+      <span id="rotationStatus" class="info-pill" style="color: #d8dbe0;">Rotation: 0°</span>
+      <span id="audioSep">•</span>
+      <span id="audioStatusText">Original Audio</span>
+      <span>•</span>
+      <span id="shortcutHint" class="kbd-hint">Space: Play/Pause, L/R: Rotate, F: Fullscreen</span>
+    </div>
+  </main>
+
+  <div id="statusToast" class="status-toast">
+    <span id="statusToastText"></span>
+  </div>
+
+  <script src="player.js"></script>
+</body>
+</html>

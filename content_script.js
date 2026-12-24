@@ -1,6 +1,7 @@
 // content_script.js
-// Specialized Instagram Media Extractor & Button Injector.
-// Supports: Profile Grid, Post/Reel Modals, Standalone Posts, Feed, Reels, Stories, DMs.
+// Toystaller: Instagram Edition (v2.0)
+// Coordinates page interceptor injection, overlay button creation, fresh media resolution,
+// and opening media inside the embedded viewer tab (player.html).
 
 let toystallerBooted = false;
 
@@ -8,7 +9,6 @@ function bootToystaller() {
     if (toystallerBooted) return;
     toystallerBooted = true;
 
-    // Inject platforms/instagram.js and page_interceptor.js into the MAIN world
     const scriptsToInject = [
         'platforms/instagram.js',
         'page_interceptor.js'
@@ -37,15 +37,27 @@ function bootToystaller() {
     }
 }
 
+// Keep insertion order fresh so the newest intercepted stream sits at the end
 const pageInterceptedVideoUrls = new Set();
 window.addEventListener('message', (e) => {
     if (e.data && e.data.type === 'toystaller_video_urls' && Array.isArray(e.data.urls)) {
-        e.data.urls.forEach(url => pageInterceptedVideoUrls.add(url));
+        e.data.urls.forEach(rawUrl => {
+            if (!rawUrl || typeof rawUrl !== 'string') return;
+            const cleaned = rawUrl
+                .replace(/\\\//g, '/')
+                .replace(/&amp;/g, '&')
+                .replace(/\\u0026/g, '&')
+                .replace(/([?&])bytestart=\d+&?/g, '$1')
+                .replace(/([?&])byteend=\d+&?/g, '$1')
+                .replace(/[?&]$/, '')
+                .trim();
+            if (!cleaned || cleaned.toLowerCase().startsWith('blob:')) return;
+            pageInterceptedVideoUrls.delete(cleaned);
+            pageInterceptedVideoUrls.add(cleaned);
+        });
     }
 });
 
-// Safe wrapper for chrome.runtime.sendMessage to prevent
-// "Extension context invalidated" errors after extension reload
 function safeSendMessage(msg, callback) {
     try {
         if (!chrome.runtime || !chrome.runtime.id) return;
@@ -61,54 +73,32 @@ function safeSendMessage(msg, callback) {
     }
 }
 
-function triggerDownload(url) {
-    safeSendMessage({ action: 'downloadMedia', url: url }, (response) => {
-        if (!response || !response.success) {
-            console.error("Download failed or was rejected.");
-        }
-    });
+function isUsableMediaUrl(urlStr) {
+    if (!urlStr || typeof urlStr !== 'string') return false;
+    const lower = urlStr.toLowerCase();
+    if (lower.startsWith('blob:') || lower.startsWith('data:')) return false;
+    if (lower.includes('//www.instagram.com') || lower.includes('//instagram.com')) return false;
+    return lower.startsWith('http://') || lower.startsWith('https://');
 }
 
-function scoreVideoUrl(url) {
-    let score = 0;
+function isValidVideoCandidate(url) {
+    if (!isUsableMediaUrl(url)) return false;
     const lower = url.toLowerCase();
-    if (lower.includes('.mp4') || lower.includes('.m4v')) score += 10;
-    if (lower.includes('.m3u8') || lower.includes('.mpd') || lower.includes('/playlist/') || lower.includes('/manifest/') || lower.includes('stream_type=dash') || lower.includes('dash')) score -= 50;
-    if (lower.includes('bytestart') || lower.includes('byteend')) score -= 50;
-    
-    // Aggressive scoring for HD resolutions
-    if (lower.includes('1080')) score += 20;
-    else if (lower.includes('720')) score += 10;
-    else if (lower.includes('480')) score += 5;
-    else if (lower.includes('360')) score += 2;
-    
-    // Heavily penalize image thumbnails to prevent them being picked as videos
-    if (lower.includes('videocover') || lower.includes('/image/') || lower.includes('.jpg') || lower.includes('.png') || lower.includes('.webp')) {
-        score -= 500;
-    }
-
-    score += Math.min(url.length / 100, 5);
-    return score;
+    if (lower.includes('bytestart') || lower.includes('byteend')) return false;
+    if (lower.includes('videocover') || lower.includes('/image/') || lower.includes('.jpg') || lower.includes('.jpeg') || lower.includes('.png') || lower.includes('.webp')) return false;
+    if (lower.includes('.m3u8') || lower.includes('.mpd') || lower.includes('stream_type=dash')) return false;
+    return true;
 }
 
-function pickBestVideoUrl(urls) {
+// Prefer the most recently intercepted valid video stream so we never return a stale Reel
+function pickMostRecentVideoUrl(urls) {
     if (!urls || urls.length === 0) return null;
-    let playable = urls.filter(u => {
-        const lower = u.toLowerCase();
-        if (lower.includes('bytestart') || lower.includes('byteend')) return false;
-        if (lower.includes('videocover') || lower.includes('/image/') || lower.includes('.jpg') || lower.includes('.png') || lower.includes('.webp')) return false;
-        if (lower.includes('.m3u8') || lower.includes('.mpd') || lower.includes('stream_type=dash')) return false;
-        return true;
-    });
-    if (playable.length === 0) {
-        playable = urls.filter(u => {
-            const lower = u.toLowerCase();
-            return !(lower.includes('videocover') || lower.includes('/image/') || lower.includes('.jpg') || lower.includes('.png') || lower.includes('.webp'));
-        });
-        if (playable.length === 0) return null;
+    for (let i = urls.length - 1; i >= 0; i--) {
+        if (isValidVideoCandidate(urls[i])) {
+            return urls[i];
+        }
     }
-    const sorted = [...playable].sort((a, b) => scoreVideoUrl(b) - scoreVideoUrl(a));
-    return sorted[0];
+    return null;
 }
 
 function isRawMediaTab() {
@@ -151,13 +141,174 @@ const PlatformManager = {
     }
 };
 
+function getFilenamePart(urlStr) {
+    try {
+        const parts = new URL(urlStr).pathname.split('/');
+        const name = parts.pop();
+        return (name && name.length > 5) ? name : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function getHighResImageUrlFromDOM(media) {
+    let finalUrl = media.currentSrc || media.src || '';
+
+    if (media.srcset) {
+        const srcsetItems = media.srcset.split(',').map(s => s.trim().split(' '));
+        if (srcsetItems.length > 0) {
+            const largest = srcsetItems.sort((a, b) => {
+                const wA = parseInt(a[1] || '0', 10) || 0;
+                const wB = parseInt(b[1] || '0', 10) || 0;
+                return wB - wA;
+            })[0];
+            if (largest && largest[0]) {
+                finalUrl = largest[0];
+            }
+        }
+    }
+
+    return isUsableMediaUrl(finalUrl) ? finalUrl : null;
+}
+
+function getPosterFromDOM(media) {
+    const posterAttr = media.getAttribute('poster');
+    if (isUsableMediaUrl(posterAttr)) return posterAttr;
+
+    let current = media;
+    for (let i = 0; i < 4 && current; i++) {
+        const img = current.querySelector ? current.querySelector('img') : null;
+        if (img) {
+            const candidate = getHighResImageUrlFromDOM(img);
+            if (candidate) return candidate;
+        }
+        current = current.parentElement;
+    }
+    return null;
+}
+
+function openViewer(payload) {
+    if (!payload || !isUsableMediaUrl(payload.url)) {
+        alert('Could not find a valid media URL yet.\n\nMake sure the media has finished loading or started playing, then click again.');
+        return;
+    }
+    safeSendMessage({
+        action: 'openInNewTab',
+        url: payload.url,
+        audioUrl: payload.audioUrl || null,
+        posterUrl: payload.posterUrl || null,
+        isVideo: Boolean(payload.isVideo),
+        pageUrl: window.location.href
+    });
+}
+
+function resolveMediaFresh(media, isVideo, callback) {
+    const reqId = Math.random().toString(36).substring(2, 15);
+    media.setAttribute('data-magic-id', reqId);
+
+    let resolved = false;
+    const finish = (res) => {
+        if (resolved) return;
+        resolved = true;
+        window.removeEventListener('message', handler);
+        callback(res);
+    };
+
+    const handler = (ev) => {
+        if (!ev.data || ev.data.type !== 'magic_response_react_url_' + reqId) return;
+        if (ev.data.url && isUsableMediaUrl(ev.data.url)) {
+            finish({
+                url: ev.data.url,
+                audioUrl: ev.data.audioUrl || null,
+                posterUrl: ev.data.posterUrl || (isVideo ? getPosterFromDOM(media) : null),
+                isVideo: isVideo
+            });
+        } else {
+            resolveMediaFallback(media, isVideo, finish);
+        }
+    };
+
+    window.addEventListener('message', handler);
+    window.postMessage({ type: 'magic_get_react_url', id: reqId, isVideo: isVideo }, '*');
+
+    setTimeout(() => {
+        if (!resolved) {
+            resolveMediaFallback(media, isVideo, finish);
+        }
+    }, 350);
+}
+
+function resolveMediaFallback(media, isVideo, callback) {
+    if (!isVideo) {
+        const url = media.tagName.toLowerCase() === 'video'
+            ? getPosterFromDOM(media)
+            : getHighResImageUrlFromDOM(media);
+        callback(url ? { url, audioUrl: null, posterUrl: null, isVideo: false } : null);
+        return;
+    }
+
+    const currentSrc = media.currentSrc || media.src || '';
+    const posterUrl = getPosterFromDOM(media);
+
+    // 1. Direct non-blob video source on element
+    if (isUsableMediaUrl(currentSrc)) {
+        callback({ url: currentSrc, audioUrl: null, posterUrl, isVideo: true });
+        return;
+    }
+
+    // 2. <source> child tag
+    const sourceTag = media.querySelector ? media.querySelector('source') : null;
+    if (sourceTag && isUsableMediaUrl(sourceTag.src)) {
+        callback({ url: sourceTag.src, audioUrl: null, posterUrl, isVideo: true });
+        return;
+    }
+
+    // 3. Match by filename against page-intercepted URLs
+    const platform = PlatformManager.getPlatform();
+    const recentPageUrls = Array.from(pageInterceptedVideoUrls);
+    const filteredPage = platform.filterBackgroundUrls
+        ? platform.filterBackgroundUrls(recentPageUrls, true)
+        : recentPageUrls;
+
+    const currentName = getFilenamePart(currentSrc);
+    if (currentName && filteredPage.length > 0) {
+        const matches = filteredPage.filter(u => getFilenamePart(u) === currentName);
+        const matchedBest = pickMostRecentVideoUrl(matches);
+        if (matchedBest) {
+            callback({ url: matchedBest, audioUrl: null, posterUrl, isVideo: true });
+            return;
+        }
+    }
+
+    // 4. Most recent valid page-intercepted video URL
+    const recentBest = pickMostRecentVideoUrl(filteredPage);
+    if (recentBest) {
+        callback({ url: recentBest, audioUrl: null, posterUrl, isVideo: true });
+        return;
+    }
+
+    // 5. Last resort: background webRequest cache
+    safeSendMessage({ action: 'getMediaUrls', mediaType: 'video' }, (response) => {
+        if (response && response.urls && response.urls.length > 0) {
+            const filteredBg = platform.filterBackgroundUrls
+                ? platform.filterBackgroundUrls(response.urls, true)
+                : response.urls;
+            const bgBest = pickMostRecentVideoUrl(filteredBg);
+            if (bgBest) {
+                callback({ url: bgBest, audioUrl: null, posterUrl, isVideo: true });
+                return;
+            }
+        }
+        callback(null);
+    });
+}
+
 function injectDownloadButtons() {
     if (isRawMediaTab()) return;
 
     const platform = PlatformManager.getPlatform();
     const hasModal = platform.hasActiveModal();
 
-    // Re-sync existing overlay displays when modal state changes
     if (window.magicOverlayManager) {
         window.magicOverlayManager.updateAllPositions();
     }
@@ -166,17 +317,10 @@ function injectDownloadButtons() {
 
     mediaElements.forEach(media => {
         if (platform.isThumbnail(media)) return;
-        
-        // If a modal is open, strictly ignore any media not inside the modal
         if (hasModal && !platform.isInsideModal(media)) return;
 
         if (window.magicOverlayManager && !window.magicOverlayManager.overlays.has(media)) {
             const isVideo = media.tagName.toLowerCase() === 'video';
-            const magicId = Math.random().toString(36).substring(2, 15);
-            if (isVideo) {
-                media.dataset.magicId = magicId;
-            }
-
             const scale = platform.getButtonScale(media);
 
             const createButtonsFn = () => {
@@ -193,313 +337,81 @@ function injectDownloadButtons() {
                     align-items: center;
                     justify-content: center;
                     pointer-events: auto;
-                    opacity: 0.55;
-                    transition: opacity 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
+                    opacity: 0.72;
+                    transition: opacity 0.15s ease, background-color 0.15s ease;
                     box-shadow: 0 2px 6px rgba(0,0,0,0.45);
-                    transform: scale(${scale});
-                    transform-origin: center;
-                    margin: 0 4px;
+                    margin: 0 3px;
                 `;
 
                 const iconSize = Math.round(16 * scale);
 
-                const getHighResImageUrl = () => {
-                    let finalUrl = media.currentSrc || media.src;
-                    
-                    if (media.srcset) {
-                        const srcsetItems = media.srcset.split(',').map(s => s.trim().split(' '));
-                        if (srcsetItems.length > 0) {
-                            const largest = srcsetItems.sort((a, b) => {
-                                const wA = parseInt(a[1] || '0');
-                                const wB = parseInt(b[1] || '0');
-                                return wB - wA;
-                            })[0];
-                            if (largest && largest[0]) {
-                                finalUrl = largest[0];
-                            }
-                        }
-                    }
-                    
-                    if (finalUrl) {
-                        const lower = finalUrl.toLowerCase();
-                        if (lower.startsWith('blob:') || lower.startsWith('data:')) return null;
-                        if (lower.includes('//www.instagram.com') || lower.includes('//instagram.com')) return null;
-                    }
-                    
-                    return finalUrl;
-                };
-
-                // Blue Button: Open Video/Image in new tab
+                // Primary Button: Open Video/Image in embedded viewer tab
+                // Always visible from creation so overlay container width never jumps
                 const openBtn = document.createElement('button');
                 openBtn.className = 'magic-open-btn';
-                openBtn.title = isVideo ? 'Open video in new tab' : 'Open image in new tab';
+                openBtn.type = 'button';
+                openBtn.title = isVideo ? 'Open video in Toystaller viewer' : 'Open photo in Toystaller viewer';
                 openBtn.innerHTML = `<svg width="${iconSize}" height="${iconSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>`;
-                openBtn.style.cssText = makeBtnStyle('rgba(30,30,30,0.75)');
-
-                // For video elements, hide the blue button until we confirm a valid URL exists
-                if (isVideo) {
-                    openBtn.style.display = 'none';
-                }
+                openBtn.style.cssText = makeBtnStyle('rgba(30,30,30,0.82)');
 
                 openBtn.addEventListener('mouseenter', () => {
                     openBtn.style.opacity = '1';
                     openBtn.style.backgroundColor = 'rgba(52, 152, 219, 0.95)';
                 });
                 openBtn.addEventListener('mouseleave', () => {
-                    openBtn.style.opacity = '0.55';
-                    openBtn.style.backgroundColor = 'rgba(30,30,30,0.75)';
+                    openBtn.style.opacity = '0.72';
+                    openBtn.style.backgroundColor = 'rgba(30,30,30,0.82)';
                 });
                 openBtn.addEventListener('click', (e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (!isVideo) {
-                        const imgMagicId = Math.random().toString(36).substring(2, 15);
-                        media.setAttribute('data-magic-id', imgMagicId);
-                        let resolved = false;
-                        const handler = (ev) => {
-                            if (!ev.data || ev.data.type !== 'magic_response_react_url_' + imgMagicId) return;
-                            if (resolved) return;
-                            resolved = true;
-                            window.removeEventListener('message', handler);
-                            if (ev.data.url) {
-                                safeSendMessage({ action: 'openInNewTab', url: ev.data.url });
-                            } else {
-                                safeSendMessage({ action: 'openInNewTab', url: getHighResImageUrl() });
-                            }
-                        };
-                        window.addEventListener('message', handler);
-                        window.postMessage({ type: 'magic_get_react_url', id: imgMagicId, isVideo: false }, '*');
-                        setTimeout(() => {
-                            if (resolved) return;
-                            resolved = true;
-                            window.removeEventListener('message', handler);
-                            safeSendMessage({ action: 'openInNewTab', url: getHighResImageUrl() });
-                        }, 250);
-                    } else {
-                        getMediaUrl((url) => {
-                            safeSendMessage({ action: 'openInNewTab', url: url });
-                        });
-                    }
+                    // Resolve fresh on click so recycled Reels <video> nodes never open stale videos
+                    resolveMediaFresh(media, isVideo, (result) => {
+                        if (result && result.url) {
+                            openViewer(result);
+                        } else if (isVideo) {
+                            alert('Could not find the video URL yet.\n\nMake sure the reel has started playing, then click again.');
+                        } else {
+                            alert('Could not find a high-resolution image URL for this item.');
+                        }
+                    });
                 });
                 buttons.push(openBtn);
 
-                // Red Button: Open Thumbnail/Poster in new tab
+                // Secondary Button: Open Thumbnail/Poster (videos) or Photo (images) in embedded viewer tab
                 const imgBtn = document.createElement('button');
                 imgBtn.className = 'magic-img-btn';
-                imgBtn.title = isVideo ? 'Open thumbnail in new tab' : 'Open image in new tab';
-                imgBtn.innerHTML = `<svg width="${iconSize}" height="${iconSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>`;
-                imgBtn.style.cssText = makeBtnStyle('rgba(30,30,30,0.75)');
+                imgBtn.type = 'button';
+                imgBtn.title = isVideo ? 'Open video cover in Toystaller viewer' : 'Open photo in Toystaller viewer';
+                imgBtn.innerHTML = `<svg width="${iconSize}" height="${iconSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>`;
+                imgBtn.style.cssText = makeBtnStyle('rgba(30,30,30,0.82)');
+
                 imgBtn.addEventListener('mouseenter', () => {
                     imgBtn.style.opacity = '1';
-                    imgBtn.style.backgroundColor = 'rgba(231, 76, 60, 0.95)';
+                    imgBtn.style.backgroundColor = 'rgba(225, 48, 108, 0.95)';
                 });
                 imgBtn.addEventListener('mouseleave', () => {
-                    imgBtn.style.opacity = '0.55';
-                    imgBtn.style.backgroundColor = 'rgba(30,30,30,0.75)';
+                    imgBtn.style.opacity = '0.72';
+                    imgBtn.style.backgroundColor = 'rgba(30,30,30,0.82)';
                 });
                 imgBtn.addEventListener('click', (e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (isVideo) {
-                        let poster = media.getAttribute('poster');
-                        
-                        // Fallback 1: Look for nearby image tag
-                        if (!poster) {
-                            let current = media;
-                            for (let i = 0; i < 4 && current && !poster; i++) {
-                                const img = current.querySelector ? current.querySelector('img') : null;
-                                if (img && img.src && !img.src.startsWith('data:')) {
-                                    poster = img.src;
-                                }
-                                current = current.parentElement;
-                            }
+                    resolveMediaFresh(media, false, (result) => {
+                        if (result && result.url) {
+                            openViewer({ url: result.url, isVideo: false });
+                        } else {
+                            alert('No cover image available for this media.');
                         }
-
-                        // Fallback 2: React Fiber extraction for poster
-                        const thumbMagicId = Math.random().toString(36).substring(2, 15);
-                        media.setAttribute('data-magic-id', thumbMagicId);
-                        let resolved = false;
-                        const handler = (ev) => {
-                            if (!ev.data || ev.data.type !== 'magic_response_react_url_' + thumbMagicId) return;
-                            if (resolved) return;
-                            resolved = true;
-                            window.removeEventListener('message', handler);
-                            if (ev.data.url) {
-                                safeSendMessage({ action: 'openInNewTab', url: ev.data.url });
-                            } else if (poster) {
-                                safeSendMessage({ action: 'openInNewTab', url: poster });
-                            } else {
-                                alert('No thumbnail image available for this video.');
-                            }
-                        };
-                        window.addEventListener('message', handler);
-                        window.postMessage({ type: 'magic_get_react_url', id: thumbMagicId, isVideo: false }, '*');
-                        
-                        setTimeout(() => {
-                            if (resolved) return;
-                            resolved = true;
-                            window.removeEventListener('message', handler);
-                            if (poster) {
-                                safeSendMessage({ action: 'openInNewTab', url: poster });
-                            } else {
-                                alert('No thumbnail image available for this video.');
-                            }
-                        }, 350);
-                    } else {
-                        safeSendMessage({ action: 'openInNewTab', url: getHighResImageUrl() });
-                    }
+                    });
                 });
                 buttons.push(imgBtn);
 
                 return buttons;
             };
 
-            // Pre-resolve video URL to conditionally show/hide the blue button
-            const preResolveVideoUrl = (openBtn) => {
-                if (!isVideo) return;
-                getMediaUrl((url) => {
-                    if (url) {
-                        openBtn.__resolvedVideoUrl = url;
-                        openBtn.style.display = 'flex';
-                    }
-                }, true);
-            };
-
-            const getMediaUrl = (callback, silent = false) => {
-                if (isVideo) {
-                    let resolved = false;
-                    const handler = (e) => {
-                        if (!e.data || e.data.type !== 'magic_response_react_url_' + magicId) return;
-                        if (resolved) return;
-                        resolved = true;
-                        window.removeEventListener('message', handler);
-                        if (e.data.url) {
-                            callback(e.data.url);
-                        } else {
-                            getMediaUrlFallback(callback, silent);
-                        }
-                    };
-                    window.addEventListener('message', handler);
-                    window.postMessage({ type: 'magic_get_react_url', id: magicId, isVideo: isVideo }, '*');
-
-                    setTimeout(() => {
-                        if (resolved) return;
-                        resolved = true;
-                        window.removeEventListener('message', handler);
-                        getMediaUrlFallback(callback, silent);
-                    }, 350);
-                    return;
-                }
-
-                getMediaUrlFallback(callback, silent);
-            };
-
-            const getMediaUrlFallback = (callback, silent = false) => {
-                const currentSrc = media.currentSrc || media.src || '';
-                const isBlobSource = currentSrc.startsWith('blob:') || currentSrc.startsWith('data:');
-
-                if (isVideo && isBlobSource && pageInterceptedVideoUrls.size > 0) {
-                    const platform = PlatformManager.getPlatform();
-                    const platformVideos = platform.filterBackgroundUrls ? platform.filterBackgroundUrls(Array.from(pageInterceptedVideoUrls), true) : Array.from(pageInterceptedVideoUrls);
-
-                    if (platformVideos.length > 0) {
-                        const best = pickBestVideoUrl(platformVideos);
-                        if (best) {
-                            callback(best);
-                            return;
-                        }
-                    }
-                }
-
-                const getFilename = (urlStr) => {
-                    try {
-                        const parts = new URL(urlStr).pathname.split('/');
-                        const name = parts.pop();
-                        return (name && name.length > 5) ? name : null;
-                    } catch (e) { return null; }
-                };
-
-                const currentFilename = getFilename(currentSrc);
-
-                if (isVideo && pageInterceptedVideoUrls.size > 0 && currentFilename) {
-                    const matches = Array.from(pageInterceptedVideoUrls).filter(u => {
-                        const interceptedName = getFilename(u);
-                        return interceptedName && interceptedName === currentFilename && !u.includes('bytestart');
-                    });
-
-                    if (matches.length > 0) {
-                        const best = pickBestVideoUrl(matches);
-                        if (best) {
-                            callback(best);
-                            return;
-                        }
-                    }
-                }
-
-                const isInternalPage = (urlStr) => {
-                    const lower = (urlStr || '').toLowerCase();
-                    return lower.includes('//www.instagram.com') ||
-                           lower.includes('//instagram.com');
-                };
-
-                if (isVideo && media.currentSrc &&
-                    !media.currentSrc.startsWith('blob:') &&
-                    !media.currentSrc.startsWith('data:') &&
-                    !isInternalPage(media.currentSrc)) {
-                    callback(media.currentSrc);
-                    return;
-                }
-
-                if (media.src && !media.src.startsWith('blob:') && !media.src.startsWith('data:') && !isInternalPage(media.src)) {
-                    callback(media.src);
-                    return;
-                }
-
-                if (isVideo) {
-                    const sourceTag = media.querySelector('source');
-                    if (sourceTag && sourceTag.src &&
-                        !sourceTag.src.startsWith('blob:') &&
-                        !sourceTag.src.startsWith('data:') &&
-                        !isInternalPage(sourceTag.src)) {
-                        callback(sourceTag.src);
-                        return;
-                    }
-                }
-
-                // Last resort: ask background script for network-intercepted URLs
-                const mediaType = isVideo ? 'video' : 'img';
-                safeSendMessage({ action: 'getMediaUrls', mediaType: mediaType }, (response) => {
-                    if (response && response.urls && response.urls.length > 0) {
-                        const platform = PlatformManager.getPlatform();
-                        let candidates = response.urls;
-                        const filtered = platform.filterBackgroundUrls(candidates, isVideo);
-                        if (filtered && filtered.length > 0) candidates = filtered;
-                        
-                        const best = pickBestVideoUrl(candidates);
-                        if (best) {
-                            callback(best);
-                            return;
-                        }
-                    }
-                    if (!silent) {
-                        alert('Could not find the video URL yet.\n\nTip: Make sure the video has started playing, then click the button again.');
-                    }
-                });
-            };
-
             if (window.magicOverlayManager) {
                 window.magicOverlayManager.addOverlay(media, createButtonsFn);
-                if (isVideo) {
-                    setTimeout(() => {
-                        const overlay = window.magicOverlayManager.overlays.get(media);
-                        if (overlay && overlay.container) {
-                            const openBtn = overlay.container.querySelector('.magic-open-btn');
-                            if (openBtn) {
-                                preResolveVideoUrl(openBtn);
-                            }
-                        }
-                    }, 100);
-                }
             }
         }
     });
@@ -514,7 +426,6 @@ function scheduleInject() {
     }, 150);
 }
 
-// Automatically boot for Instagram
 bootToystaller();
 
 // --- Dashboard UI Injection ---
@@ -544,37 +455,30 @@ function toggleDashboardOverlay() {
         <style>
             :host {
                 all: initial;
-                font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             }
             .dashboard {
                 width: 320px;
-                background: rgba(20, 20, 20, 0.85);
-                backdrop-filter: blur(16px);
-                -webkit-backdrop-filter: blur(16px);
+                background: rgba(20, 20, 24, 0.94);
+                backdrop-filter: blur(14px);
+                -webkit-backdrop-filter: blur(14px);
                 border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 16px;
-                padding: 20px;
+                border-radius: 12px;
+                padding: 18px;
                 color: #fff;
-                box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
-                animation: slideIn 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
-            }
-            @keyframes slideIn {
-                from { opacity: 0; transform: translateY(-20px) scale(0.95); }
-                to { opacity: 1; transform: translateY(0) scale(1); }
+                box-shadow: 0 10px 36px rgba(0, 0, 0, 0.5);
             }
             .header {
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
-                margin-bottom: 16px;
+                margin-bottom: 12px;
             }
             .header h2 {
                 margin: 0;
-                font-size: 18px;
-                font-weight: 600;
-                background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
-                -webkit-background-clip: text;
-                -webkit-text-fill-color: transparent;
+                font-size: 16px;
+                font-weight: 700;
+                color: #fff;
             }
             .close-btn {
                 background: none;
@@ -582,7 +486,6 @@ function toggleDashboardOverlay() {
                 color: #aaa;
                 cursor: pointer;
                 font-size: 20px;
-                transition: color 0.2s;
                 padding: 0;
                 display: flex;
                 align-items: center;
@@ -593,37 +496,36 @@ function toggleDashboardOverlay() {
             }
             .close-btn:hover { color: #fff; background: rgba(255,255,255,0.1); }
             .info-row {
-                font-size: 13px;
+                font-size: 12.5px;
                 color: #aaa;
-                text-align: center;
-                padding: 8px 0;
+                padding: 4px 0 8px;
             }
             .specialization {
-                margin-top: 10px;
+                margin-top: 8px;
                 padding: 12px;
                 background: rgba(255, 255, 255, 0.05);
                 border-radius: 8px;
                 font-size: 12px;
-                line-height: 1.5;
+                line-height: 1.55;
                 color: #ddd;
-                border-left: 3px solid #4facfe;
+                border-left: 3px solid #e1306c;
             }
         </style>
-        
+
         <div class="dashboard">
             <div class="header">
-                <h2>Toystaller v6 — Instagram</h2>
+                <h2>Toystaller: Instagram Edition v2.0</h2>
                 <button class="close-btn" id="closeBtn" title="Close">&times;</button>
             </div>
             <div class="info-row">
                 Active on Instagram
             </div>
             <div class="specialization">
-                <strong>Features:</strong><br/>
-                • Profile Grid & High-Res Avatar Downloads<br/>
-                • Modal Post & Reel Video HD Extraction<br/>
-                • Dedicated Reels & Stories Support<br/>
-                • Zero Overlay Bleed & Instant Dialog Isolation
+                <strong>What is new in v2.0:</strong><br/>
+                • Embedded media viewer tab with branding<br/>
+                • Rotate videos left or right (90°) and reset<br/>
+                • Rotation-aware fullscreen with upright controls<br/>
+                • Fixed Reels button movement and video matching
             </div>
         </div>
     `;

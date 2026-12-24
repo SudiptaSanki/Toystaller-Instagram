@@ -1,15 +1,15 @@
 // overlay_manager.js
 // Tracks media elements and positions action buttons safely on document.body.
-// v4: Section-aware modal suppression, zero-bleed backdrop isolation, smart corner placement,
-//     clamped-inside-frame positioning, per-section toggle support.
+// v2: rAF-throttled sync, locked corner support on Reels/Stories, corner hysteresis while hovered,
+//     full-frame click-layer exclusion, integer pixel rounding, and platform.getHoverHost delegation.
 
 class OverlayManager {
     constructor() {
         this.overlays = new Map();
         this.activeEntry = null;
         this.hideTimeout = null;
+        this._rafPending = false;
 
-        // Per-section toggle settings (loaded from chrome.storage)
         this._sectionToggles = {
             toystaller_show_grid:    true,
             toystaller_show_feed:    true,
@@ -18,12 +18,11 @@ class OverlayManager {
         };
         this._loadToggles();
 
-        // Listen for settings changes from popup
         if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
             chrome.runtime.onMessage.addListener((msg) => {
                 if (msg && msg.action === 'toystaller_settings_changed') {
                     this._sectionToggles[msg.key] = msg.value;
-                    this.updateAllPositions();
+                    this._scheduleUpdateAll();
                 }
             });
         }
@@ -32,12 +31,11 @@ class OverlayManager {
         document.addEventListener('mousemove', this._onMouseMove, true);
         document.addEventListener('pointermove', this._onMouseMove, true);
 
-        window.addEventListener('scroll', () => this.updateAllPositions(), true);
-        window.addEventListener('resize', () => this.updateAllPositions());
+        window.addEventListener('scroll', () => this._scheduleUpdateAll(), true);
+        window.addEventListener('resize', () => this._scheduleUpdateAll());
 
-        // Instant modal listener — when a dialog/modal opens or closes, immediately sync overlay visibility
         this._modalObserver = new MutationObserver(() => {
-            this.updateAllPositions();
+            this._scheduleUpdateAll();
         });
         const obsTarget = document.documentElement || document.body;
         if (obsTarget) {
@@ -49,7 +47,16 @@ class OverlayManager {
             });
         }
 
-        setInterval(() => this.updateAllPositions(), 1000);
+        setInterval(() => this._scheduleUpdateAll(), 1000);
+    }
+
+    _scheduleUpdateAll() {
+        if (this._rafPending) return;
+        this._rafPending = true;
+        requestAnimationFrame(() => {
+            this._rafPending = false;
+            this.updateAllPositions();
+        });
     }
 
     _loadToggles() {
@@ -62,10 +69,10 @@ class OverlayManager {
                             this._sectionToggles[key] = result[key];
                         }
                     }
-                    this.updateAllPositions();
+                    this._scheduleUpdateAll();
                 });
             }
-        } catch(e) { /* storage unavailable */ }
+        } catch (e) { /* storage unavailable */ }
     }
 
     _isSectionDisabledByToggle() {
@@ -73,15 +80,12 @@ class OverlayManager {
         if (!platform || !platform.getSection) return false;
         const section = platform.getSection();
 
-        // Reels, modals, and standalone posts are ALWAYS enabled (never toggled off)
         if (section === 'reels' || section === 'modal' || section === 'post_standalone') return false;
 
-        // Map sections to toggle keys
         if (section === 'feed')    return !this._sectionToggles.toystaller_show_feed;
         if (section === 'stories') return !this._sectionToggles.toystaller_show_stories;
         if (section === 'direct')  return !this._sectionToggles.toystaller_show_dm;
 
-        // All profile grid sections and explore → grid toggle
         if (section.startsWith('profile_') || section === 'explore') {
             return !this._sectionToggles.toystaller_show_grid;
         }
@@ -121,6 +125,12 @@ class OverlayManager {
     }
 
     _findHoverHost(media) {
+        const platform = this._getPlatform();
+        if (platform && platform.getHoverHost) {
+            const host = platform.getHoverHost(media);
+            if (host) return host;
+        }
+
         const mediaRect = media.getBoundingClientRect();
         if (mediaRect.width === 0 || mediaRect.height === 0) return media;
 
@@ -154,27 +164,27 @@ class OverlayManager {
         while (node && node !== document.body && node !== document.documentElement && depth < 15) {
             if (node.nodeType === Node.ELEMENT_NODE) {
                 const style = window.getComputedStyle(node);
-                if (style.overflow === 'hidden' || style.overflow === 'scroll' || style.overflow === 'auto' || 
+                if (style.overflow === 'hidden' || style.overflow === 'scroll' || style.overflow === 'auto' ||
                     style.overflowY === 'hidden' || style.overflowY === 'scroll' || style.overflowY === 'auto' ||
                     style.overflowX === 'hidden' || style.overflowX === 'scroll' || style.overflowX === 'auto') {
-                    
+
                     const parentRect = node.getBoundingClientRect();
-                    
+
                     const intersectLeft = Math.max(mediaRect.left, parentRect.left);
                     const intersectTop = Math.max(mediaRect.top, parentRect.top);
                     const intersectRight = Math.min(mediaRect.right, parentRect.right);
                     const intersectBottom = Math.min(mediaRect.bottom, parentRect.bottom);
-                    
+
                     const intersectWidth = intersectRight - intersectLeft;
                     const intersectHeight = intersectBottom - intersectTop;
-                    
+
                     if (intersectWidth <= 0 || intersectHeight <= 0) {
                         return true;
                     }
-                    
+
                     const intersectArea = intersectWidth * intersectHeight;
                     const mediaArea = mediaRect.width * mediaRect.height;
-                    
+
                     if (intersectArea / mediaArea < 0.4) {
                         return true;
                     }
@@ -186,8 +196,9 @@ class OverlayManager {
         return false;
     }
 
-    _pointInRect(x, y, rect) {
-        return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    _pointInRect(x, y, rect, margin = 0) {
+        return x >= rect.left - margin && x <= rect.right + margin &&
+            y >= rect.top - margin && y <= rect.bottom + margin;
     }
 
     _getHoverRect(media, entry) {
@@ -206,12 +217,15 @@ class OverlayManager {
 
         const platform = this._getPlatform();
         const hasModal = platform && platform.hasActiveModal ? platform.hasActiveModal() : false;
+        const section = platform && platform.getSection ? platform.getSection() : '';
+        const activeReel = (section === 'reels' && platform && platform.getActiveReelVideo)
+            ? platform.getActiveReelVideo()
+            : null;
 
         let hoverCandidates = [];
 
-        // 1. Check if hovering directly over an existing button
+        // 1. Check if hovering directly over an existing button (with 6px grace margin for active overlay)
         for (const [media, entry] of this.overlays.entries()) {
-            // Modal isolation: If a modal is open, strictly ignore any media not inside the modal
             if (hasModal && platform && platform.isInsideModal && !platform.isInsideModal(media)) {
                 if (entry.container.style.display !== 'none') {
                     entry.container.style.display = 'none';
@@ -223,12 +237,12 @@ class OverlayManager {
             if (entry.container.style.display === 'none') continue;
 
             const btnRect = entry.container.getBoundingClientRect();
-            if (btnRect.width > 0 && this._pointInRect(x, y, btnRect)) {
+            const grace = entry === this.activeEntry ? 6 : 0;
+            if (btnRect.width > 0 && this._pointInRect(x, y, btnRect, grace)) {
                 this._show(entry);
                 return;
             }
 
-            // Skip if visually clipped inside a scroll container
             if (this._isClippedByAncestor(media)) continue;
 
             const hoverRect = this._getHoverRect(media, entry);
@@ -242,11 +256,24 @@ class OverlayManager {
             return;
         }
 
-        // 2. Use document.elementsFromPoint to ensure we only trigger elements that the user is actually hovering
         const hits = document.elementsFromPoint(x, y);
         if (!hits || hits.length === 0) {
             this._scheduleHide();
             return;
+        }
+
+        // On Reels, transparent React overlays often intercept pointer events above the video.
+        // Keep the single active Reel overlay visible whenever the pointer is inside its frame
+        // and not hitting an unrelated small corner control.
+        if (section === 'reels' && activeReel) {
+            const reelCandidate = hoverCandidates.find(c => c.media === activeReel);
+            if (reelCandidate) {
+                const hittingSmallControl = hits.some(el => this.isSiteControl(el, activeReel));
+                if (!hittingSmallControl) {
+                    this._show(reelCandidate.entry);
+                    return;
+                }
+            }
         }
 
         let matchedCandidates = [];
@@ -264,7 +291,6 @@ class OverlayManager {
         }
 
         if (matchedCandidates.length > 0) {
-            // Prioritize <video> tags over <img> tags (e.g. poster images covering the video)
             const videoCandidate = matchedCandidates.find(c => c.media.tagName.toLowerCase() === 'video');
             if (videoCandidate) {
                 this._show(videoCandidate.entry);
@@ -274,12 +300,11 @@ class OverlayManager {
             return;
         }
 
-        // If no candidate was actually hit by elementsFromPoint (e.g. hovering on dialog background / comments),
-        // hide any active overlay rather than guessing incorrectly.
         this._scheduleHide();
     }
 
     _show(entry) {
+        if (!entry || !entry.container) return;
         clearTimeout(this.hideTimeout);
         if (this.activeEntry && this.activeEntry !== entry) {
             this._hide(this.activeEntry);
@@ -305,7 +330,7 @@ class OverlayManager {
                 this._hide(entry);
             }
             this.activeEntry = null;
-        }, 250);
+        }, 280);
     }
 
     addOverlay(media, createButtonsFn) {
@@ -323,7 +348,7 @@ class OverlayManager {
             position: fixed;
             z-index: 2147483646;
             display: flex;
-            gap: 6px;
+            gap: 4px;
             pointer-events: none;
             opacity: 0;
             visibility: hidden;
@@ -332,7 +357,10 @@ class OverlayManager {
 
         const buttons = createButtonsFn();
         buttons.forEach(btn => {
-            btn.addEventListener('mouseenter', () => this._show(this.overlays.get(media)));
+            btn.addEventListener('mouseenter', () => {
+                const currentEntry = this.overlays.get(media);
+                if (currentEntry) this._show(currentEntry);
+            });
             container.appendChild(btn);
         });
 
@@ -341,14 +369,16 @@ class OverlayManager {
         const hoverHost = this._findHoverHost(media);
         const hostShow = () => {
             const entry = this.overlays.get(media);
-            if (entry) {
-                const curPlatform = this._getPlatform();
-                const curModal = curPlatform && curPlatform.hasActiveModal ? curPlatform.hasActiveModal() : false;
-                if (curModal && curPlatform && curPlatform.isInsideModal && !curPlatform.isInsideModal(media)) {
-                    return;
-                }
-                this._show(entry);
+            if (!entry) return;
+            const curPlatform = this._getPlatform();
+            const curModal = curPlatform && curPlatform.hasActiveModal ? curPlatform.hasActiveModal() : false;
+            if (curModal && curPlatform && curPlatform.isInsideModal && !curPlatform.isInsideModal(media)) {
+                return;
             }
+            if (curPlatform && curPlatform.isThumbnail && curPlatform.isThumbnail(media)) {
+                return;
+            }
+            this._show(entry);
         };
         const hostHide = () => this._scheduleHide();
 
@@ -365,15 +395,24 @@ class OverlayManager {
             resizeObserver.observe(hoverHost);
         }
 
-        const entry = { container, corner: null, resizeObserver, hoverHost, isVisible: false, intersectionObserver: null };
-        
+        const entry = {
+            container,
+            corner: null,
+            lastTop: null,
+            lastLeft: null,
+            resizeObserver,
+            hoverHost,
+            isVisible: false,
+            intersectionObserver: null
+        };
+
         entry.intersectionObserver = new IntersectionObserver((entries) => {
             for (const e of entries) {
                 entry.isVisible = e.isIntersecting;
                 this.updatePosition(media, container);
             }
         }, { threshold: 0.15 });
-        
+
         entry.intersectionObserver.observe(media);
 
         this.overlays.set(media, entry);
@@ -389,6 +428,15 @@ class OverlayManager {
         const entry = this.overlays.get(media);
         if (entry && (el === entry.hoverHost || entry.hoverHost.contains(el))) return false;
 
+        // Ignore large full-frame click-to-play / mute wrappers covering most of the media
+        const mediaRect = media.getBoundingClientRect();
+        if (mediaRect.width > 0 && mediaRect.height > 0) {
+            const elRect = el.getBoundingClientRect();
+            if (elRect.width >= mediaRect.width * 0.65 && elRect.height >= mediaRect.height * 0.65) {
+                return false;
+            }
+        }
+
         const tag = el.tagName.toLowerCase();
         const role = (el.getAttribute('role') || '').toLowerCase();
         const ariaLabel = (el.getAttribute('aria-label') || '').toLowerCase();
@@ -398,14 +446,22 @@ class OverlayManager {
             : '';
 
         const controlHints = ['close', 'dismiss', 'minimize', 'expand', 'fullscreen', 'menu', 'more', 'options', 'share',
-                               'mute', 'unmute', 'volume', 'sound', 'play', 'pause', 'like', 'comment', 'follow',
-                               'audio', 'speaker', 'forward', 'rewind', 'skip', 'next', 'previous', 'seek'];
+            'mute', 'unmute', 'volume', 'sound', 'play', 'pause', 'like', 'comment', 'follow',
+            'audio', 'speaker', 'forward', 'rewind', 'skip', 'next', 'previous', 'seek'];
         const hintText = `${ariaLabel} ${title} ${className}`;
         if (controlHints.some(hint => hintText.includes(hint))) return true;
 
         if (['button', 'input', 'select', 'textarea'].includes(tag)) return true;
         if (role === 'button' || role === 'menuitem') return true;
-        if (el.closest('button, [role="button"], [role="menuitem"]')) return true;
+        const nearestBtn = el.closest('button, [role="button"], [role="menuitem"]');
+        if (nearestBtn) {
+            const btnRect = nearestBtn.getBoundingClientRect();
+            if (mediaRect.width > 0 && mediaRect.height > 0 &&
+                btnRect.width >= mediaRect.width * 0.65 && btnRect.height >= mediaRect.height * 0.65) {
+                return false;
+            }
+            return true;
+        }
 
         const style = window.getComputedStyle(el);
         if (style.pointerEvents !== 'none' && parseInt(style.zIndex, 10) > 5000) return true;
@@ -421,50 +477,59 @@ class OverlayManager {
         return { preferredCorners: ['top-left', 'bottom-left', 'top-right'], padding: 12 };
     }
 
+    _cornerCenter(rect, corner, width, height, pad, topOffset) {
+        switch (corner) {
+            case 'bottom-right':
+                return { x: rect.right - pad - width / 2, y: rect.bottom - pad - height / 2 };
+            case 'bottom-left':
+                return { x: rect.left + pad + width / 2, y: rect.bottom - pad - height / 2 };
+            case 'top-left':
+                return { x: rect.left + pad + width / 2, y: rect.top + pad + topOffset + height / 2 };
+            case 'top-right':
+                return { x: rect.right - pad - width / 2, y: rect.top + pad + topOffset + height / 2 };
+            default:
+                return null;
+        }
+    }
+
     cornerHasConflict(media, rect, corner, width, height, pad = 12) {
         const config = this.getPlatformConfig();
         const topOffset = config.topOffset || 0;
-        let x;
-        let y;
+        const pt = this._cornerCenter(rect, corner, width, height, pad, topOffset);
+        if (!pt) return true;
 
-        switch (corner) {
-            case 'bottom-right':
-                x = rect.right - pad - width / 2;
-                y = rect.bottom - pad - height / 2;
-                break;
-            case 'bottom-left':
-                x = rect.left + pad + width / 2;
-                y = rect.bottom - pad - height / 2;
-                break;
-            case 'top-left':
-                x = rect.left + pad + width / 2;
-                y = rect.top + pad + topOffset + height / 2;
-                break;
-            case 'top-right':
-                x = rect.right - pad - width / 2;
-                y = rect.top + pad + topOffset + height / 2;
-                break;
-            default:
-                return true;
-        }
-
-        if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
+        if (pt.x < 0 || pt.y < 0 || pt.x > window.innerWidth || pt.y > window.innerHeight) {
             return true;
         }
 
-        const hits = document.elementsFromPoint(x, y);
+        const hits = document.elementsFromPoint(pt.x, pt.y);
         for (const el of hits) {
             if (this.isSiteControl(el, media)) return true;
         }
         return false;
     }
 
-    pickBestCorner(media, rect, container) {
+    pickBestCorner(media, rect, container, currentCorner) {
+        const config = this.getPlatformConfig();
+        const corners = [...config.preferredCorners];
+
+        // Locked sections (Reels, Stories) never jump corners
+        if (config.lockCorner) {
+            return corners[0] || 'top-left';
+        }
+
+        const entry = this.overlays.get(media);
         const width = container.offsetWidth || 80;
         const height = container.offsetHeight || 36;
-        const config = this.getPlatformConfig();
+        const topOffset = config.topOffset || 0;
 
-        const corners = [...config.preferredCorners];
+        // Hysteresis: never teleport the buttons while the user is actively hovering them
+        if (entry && this.activeEntry === entry && currentCorner) {
+            const pt = this._cornerCenter(rect, currentCorner, width, height, config.padding, topOffset);
+            if (pt && pt.x >= 0 && pt.x <= window.innerWidth && pt.y >= 0 && pt.y <= window.innerHeight) {
+                return currentCorner;
+            }
+        }
 
         for (const corner of corners) {
             if (!this.cornerHasConflict(media, rect, corner, width, height, config.padding)) {
@@ -475,10 +540,8 @@ class OverlayManager {
         return corners[0] || 'top-left';
     }
 
-    // Compute the actually visible portion of a media element by intersecting
-    // its rect with all overflow-clipping ancestors and the viewport.
     _getVisibleRect(media) {
-        let vRect = media.getBoundingClientRect();
+        const vRect = media.getBoundingClientRect();
         let visTop = vRect.top;
         let visLeft = vRect.left;
         let visBottom = vRect.bottom;
@@ -502,7 +565,6 @@ class OverlayManager {
             depth++;
         }
 
-        // Also clamp to viewport
         visTop = Math.max(visTop, 0);
         visLeft = Math.max(visLeft, 0);
         visBottom = Math.min(visBottom, window.innerHeight);
@@ -518,7 +580,7 @@ class OverlayManager {
         };
     }
 
-    applyCornerPosition(rect, container, corner, media) {
+    applyCornerPosition(rect, container, corner, media, entry) {
         const config = this.getPlatformConfig();
         const pad = config.padding;
         const topOffset = config.topOffset || 0;
@@ -549,21 +611,29 @@ class OverlayManager {
                 left = rect.left + pad;
         }
 
-        // Compute the VISIBLE portion of the media (accounts for sticky headers,
-        // overflow-hidden ancestors, and viewport edges)
         const vis = media ? this._getVisibleRect(media) : rect;
 
-        // CLAMP: Ensure buttons stay INSIDE the VISIBLE media frame
         const minTop = vis.top + 2;
         const maxTop = vis.bottom - height - 2;
         const minLeft = vis.left + 2;
         const maxLeft = vis.right - width - 2;
 
-        top = Math.max(minTop, Math.min(top, maxTop));
-        left = Math.max(minLeft, Math.min(left, maxLeft));
+        top = Math.round(Math.max(minTop, Math.min(top, maxTop)));
+        left = Math.round(Math.max(minLeft, Math.min(left, maxLeft)));
 
-        container.style.top = `${top}px`;
-        container.style.left = `${left}px`;
+        if (entry) {
+            if (entry.lastTop === null || Math.abs(top - entry.lastTop) >= 1) {
+                container.style.top = `${top}px`;
+                entry.lastTop = top;
+            }
+            if (entry.lastLeft === null || Math.abs(left - entry.lastLeft) >= 1) {
+                container.style.left = `${left}px`;
+                entry.lastLeft = left;
+            }
+        } else {
+            container.style.top = `${top}px`;
+            container.style.left = `${left}px`;
+        }
     }
 
     updatePosition(media, container) {
@@ -582,7 +652,6 @@ class OverlayManager {
         const platform = this._getPlatform();
         const hasModal = platform && platform.hasActiveModal ? platform.hasActiveModal() : false;
 
-        // Modal isolation check
         if (hasModal && platform && platform.isInsideModal && !platform.isInsideModal(media)) {
             container.style.display = 'none';
             container.style.visibility = 'hidden';
@@ -591,7 +660,6 @@ class OverlayManager {
             return;
         }
 
-        // Per-section toggle check
         if (this._isSectionDisabledByToggle()) {
             container.style.display = 'none';
             container.style.visibility = 'hidden';
@@ -600,7 +668,6 @@ class OverlayManager {
             return;
         }
 
-        // Section thumbnail/eligibility check
         if (platform && platform.isThumbnail && platform.isThumbnail(media)) {
             container.style.display = 'none';
             container.style.visibility = 'hidden';
@@ -639,16 +706,15 @@ class OverlayManager {
             container.style.pointerEvents = 'auto';
         }
 
-        const corner = this.pickBestCorner(media, rect, container);
+        const corner = this.pickBestCorner(media, rect, container, entry.corner);
         entry.corner = corner;
-        this.applyCornerPosition(rect, container, corner, media);
+        this.applyCornerPosition(rect, container, corner, media, entry);
     }
 
     updateAllPositions() {
         const platform = this._getPlatform();
         const hasModal = platform && platform.hasActiveModal ? platform.hasActiveModal() : false;
 
-        // If an active modal is open and the activeEntry is outside the modal, instantly reset it
         if (hasModal && this.activeEntry && platform && platform.isInsideModal && !platform.isInsideModal(this.activeEntry.hoverHost)) {
             this._hide(this.activeEntry);
             this.activeEntry = null;
