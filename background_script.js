@@ -1,6 +1,6 @@
 // background_script.js
-// Listens for Instagram CDN media requests, handles downloads, and opens media
-// inside the branded Toystaller: Instagram Edition embedded viewer tab (player.html).
+// Listens for Instagram CDN media requests, filters audio-only streams, handles downloads,
+// and opens media (or a missing-video prompt) inside the branded viewer tab (player.html).
 
 const interceptedMedia = {};
 
@@ -17,6 +17,27 @@ function cleanMediaUrl(rawUrl) {
         .replace(/([?&])byteend=\d+&?/g, '$1')
         .replace(/[?&]$/, '')
         .trim();
+}
+
+function isAudioOnlyUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    const lower = url.toLowerCase();
+    if (lower.includes('.m4a') || lower.includes('mime=audio') ||
+        lower.includes('heaac') || lower.includes('dash_audio') ||
+        lower.includes('_audio')) {
+        return true;
+    }
+    try {
+        const parsed = new URL(url);
+        const efg = parsed.searchParams.get('efg');
+        if (efg) {
+            const decoded = atob(efg.replace(/-/g, '+').replace(/_/g, '/')).toLowerCase();
+            if ((decoded.includes('audio') || decoded.includes('heaac')) && !decoded.includes('video')) {
+                return true;
+            }
+        }
+    } catch (e) {}
+    return false;
 }
 
 function isInvalidOrPlaylistUrl(url) {
@@ -63,8 +84,7 @@ chrome.webRequest.onResponseStarted.addListener(
 
         if (isVideo) {
             const cleaned = cleanMediaUrl(url);
-            if (!isInvalidOrPlaylistUrl(cleaned)) {
-                // Keep insertion order fresh by deleting and re-adding
+            if (!isInvalidOrPlaylistUrl(cleaned) && !isAudioOnlyUrl(cleaned)) {
                 interceptedMedia[tabId].video.delete(cleaned);
                 interceptedMedia[tabId].video.add(cleaned);
             }
@@ -76,6 +96,27 @@ chrome.webRequest.onResponseStarted.addListener(
     },
     { urls: ["<all_urls>"] }
 );
+
+function openTabNearSender(targetUrl, fallbackUrl, sender) {
+    const tabProps = { url: targetUrl };
+    if (sender.tab && sender.tab.windowId) {
+        tabProps.windowId = sender.tab.windowId;
+        if (typeof sender.tab.index === 'number') {
+            tabProps.index = sender.tab.index + 1;
+        }
+    }
+
+    chrome.tabs.create(tabProps, () => {
+        if (chrome.runtime.lastError) {
+            console.warn('Toystaller: tabs.create failed, falling back:', chrome.runtime.lastError.message);
+            chrome.tabs.create({ url: targetUrl }, () => {
+                if (chrome.runtime.lastError && fallbackUrl) {
+                    chrome.tabs.create({ url: fallbackUrl });
+                }
+            });
+        }
+    });
+}
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === 'getMediaUrls') {
@@ -112,6 +153,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     if (request.action === 'openInNewTab') {
+        // Missing-video prompt mode: open branded viewer asking user to open the Reel directly
+        if (request.missingVideo === true) {
+            let promptUrl = chrome.runtime.getURL('player.html') + '?type=video&missing=1';
+            if (request.postUrl) {
+                promptUrl += '&postUrl=' + encodeURIComponent(request.postUrl);
+            }
+            if (request.posterUrl && !request.posterUrl.toLowerCase().startsWith('blob:')) {
+                promptUrl += '&poster=' + encodeURIComponent(request.posterUrl);
+            }
+            if (request.pageUrl) {
+                promptUrl += '&source=' + encodeURIComponent(request.pageUrl);
+            }
+            openTabNearSender(promptUrl, request.postUrl || request.pageUrl, sender);
+            sendResponse({ success: true });
+            return true;
+        }
+
         const url = cleanMediaUrl(request.url || '');
         const lowerUrl = url.toLowerCase();
 
@@ -142,28 +200,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (request.posterUrl && !request.posterUrl.toLowerCase().startsWith('blob:')) {
             targetUrl += '&poster=' + encodeURIComponent(request.posterUrl);
         }
+        if (request.postUrl) {
+            targetUrl += '&postUrl=' + encodeURIComponent(request.postUrl);
+        }
         if (request.pageUrl) {
             targetUrl += '&source=' + encodeURIComponent(request.pageUrl);
         }
 
-        const tabProps = { url: targetUrl };
-        if (sender.tab && sender.tab.windowId) {
-            tabProps.windowId = sender.tab.windowId;
-            if (typeof sender.tab.index === 'number') {
-                tabProps.index = sender.tab.index + 1;
-            }
-        }
-
-        chrome.tabs.create(tabProps, () => {
-            if (chrome.runtime.lastError) {
-                console.warn('Toystaller: tabs.create failed, falling back:', chrome.runtime.lastError.message);
-                chrome.tabs.create({ url: targetUrl }, () => {
-                    if (chrome.runtime.lastError) {
-                        chrome.tabs.create({ url: url });
-                    }
-                });
-            }
-        });
+        openTabNearSender(targetUrl, url, sender);
         sendResponse({ success: true });
         return true;
     }

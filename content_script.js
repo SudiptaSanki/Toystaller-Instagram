@@ -1,9 +1,11 @@
 // content_script.js
 // Toystaller: Instagram Edition (v2.0)
 // Coordinates page interceptor injection, overlay button creation, fresh media resolution,
-// and opening media inside the embedded viewer tab (player.html).
+// and opening media (or a direct-open prompt) inside the embedded viewer tab (player.html).
 
 let toystallerBooted = false;
+
+const SHORTCODE_REGEX = /\/(reel|reels|p|tv)\/([A-Za-z0-9_-]{5,})/;
 
 function bootToystaller() {
     if (toystallerBooted) return;
@@ -51,7 +53,7 @@ window.addEventListener('message', (e) => {
                 .replace(/([?&])byteend=\d+&?/g, '$1')
                 .replace(/[?&]$/, '')
                 .trim();
-            if (!cleaned || cleaned.toLowerCase().startsWith('blob:')) return;
+            if (!cleaned || cleaned.toLowerCase().startsWith('blob:') || isAudioOnlyUrl(cleaned)) return;
             pageInterceptedVideoUrls.delete(cleaned);
             pageInterceptedVideoUrls.add(cleaned);
         });
@@ -73,6 +75,27 @@ function safeSendMessage(msg, callback) {
     }
 }
 
+function isAudioOnlyUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    const lower = url.toLowerCase();
+    if (lower.includes('.m4a') || lower.includes('mime=audio') ||
+        lower.includes('heaac') || lower.includes('dash_audio') ||
+        lower.includes('_audio')) {
+        return true;
+    }
+    try {
+        const parsed = new URL(url);
+        const efg = parsed.searchParams.get('efg');
+        if (efg) {
+            const decoded = atob(efg.replace(/-/g, '+').replace(/_/g, '/')).toLowerCase();
+            if ((decoded.includes('audio') || decoded.includes('heaac')) && !decoded.includes('video')) {
+                return true;
+            }
+        }
+    } catch (e) {}
+    return false;
+}
+
 function isUsableMediaUrl(urlStr) {
     if (!urlStr || typeof urlStr !== 'string') return false;
     const lower = urlStr.toLowerCase();
@@ -83,6 +106,7 @@ function isUsableMediaUrl(urlStr) {
 
 function isValidVideoCandidate(url) {
     if (!isUsableMediaUrl(url)) return false;
+    if (isAudioOnlyUrl(url)) return false;
     const lower = url.toLowerCase();
     if (lower.includes('bytestart') || lower.includes('byteend')) return false;
     if (lower.includes('videocover') || lower.includes('/image/') || lower.includes('.jpg') || lower.includes('.jpeg') || lower.includes('.png') || lower.includes('.webp')) return false;
@@ -98,6 +122,67 @@ function pickMostRecentVideoUrl(urls) {
             return urls[i];
         }
     }
+    return null;
+}
+
+function extractUniquePostUrlFromScope(scopeEl) {
+    if (!scopeEl || !scopeEl.querySelectorAll) return null;
+    const links = scopeEl.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"], a[href*="/tv/"]');
+    const found = new Map();
+    for (const a of links) {
+        const href = a.getAttribute('href') || '';
+        const m = href.match(SHORTCODE_REGEX);
+        if (m && m[2]) {
+            const kind = m[1] === 'reels' ? 'reel' : m[1];
+            if (!found.has(m[2])) {
+                found.set(m[2], `https://www.instagram.com/${kind}/${m[2]}/`);
+            }
+        }
+    }
+    if (found.size === 1) {
+        return Array.from(found.values())[0];
+    }
+    return null;
+}
+
+function getPostUrlFromDOM(media) {
+    if (!media) return null;
+
+    const slideLi = media.closest ? media.closest('li') : null;
+    if (slideLi) {
+        const liUrl = extractUniquePostUrlFromScope(slideLi);
+        if (liUrl) return liUrl;
+    }
+
+    const postContainer = media.closest ? media.closest('article, [role="dialog"]') : null;
+    if (postContainer) {
+        const postUrl = extractUniquePostUrlFromScope(postContainer);
+        if (postUrl) return postUrl;
+    }
+
+    let node = media;
+    for (let depth = 0; node && node !== document.body && node !== document.documentElement && depth < 12; depth++) {
+        const role = (node.getAttribute && node.getAttribute('role') || '').toLowerCase();
+        if (role === 'main') break;
+        if (node.tagName && node.tagName.toLowerCase() === 'a') {
+            const href = node.getAttribute('href') || '';
+            const m = href.match(SHORTCODE_REGEX);
+            if (m && m[2]) {
+                const kind = m[1] === 'reels' ? 'reel' : m[1];
+                return `https://www.instagram.com/${kind}/${m[2]}/`;
+            }
+        }
+        const scoped = extractUniquePostUrlFromScope(node);
+        if (scoped) return scoped;
+        node = node.parentElement;
+    }
+
+    const pathMatch = window.location.pathname.match(SHORTCODE_REGEX);
+    if (pathMatch && pathMatch[2]) {
+        const kind = pathMatch[1] === 'reels' ? 'reel' : pathMatch[1];
+        return `https://www.instagram.com/${kind}/${pathMatch[2]}/`;
+    }
+
     return null;
 }
 
@@ -175,28 +260,43 @@ function getPosterFromDOM(media) {
     const posterAttr = media.getAttribute('poster');
     if (isUsableMediaUrl(posterAttr)) return posterAttr;
 
-    let current = media;
-    for (let i = 0; i < 4 && current; i++) {
-        const img = current.querySelector ? current.querySelector('img') : null;
+    const scope = media.closest ? (media.closest('li, article, [role="dialog"]') || media.parentElement) : media.parentElement;
+    if (scope && scope.querySelector) {
+        const img = scope.querySelector('img');
         if (img) {
             const candidate = getHighResImageUrlFromDOM(img);
             if (candidate) return candidate;
         }
-        current = current.parentElement;
     }
     return null;
 }
 
 function openViewer(payload) {
-    if (!payload || !isUsableMediaUrl(payload.url)) {
+    if (!payload) return;
+
+    if (payload.missingVideo) {
+        safeSendMessage({
+            action: 'openInNewTab',
+            missingVideo: true,
+            isVideo: true,
+            postUrl: payload.postUrl || null,
+            posterUrl: payload.posterUrl || null,
+            pageUrl: window.location.href
+        });
+        return;
+    }
+
+    if (!isUsableMediaUrl(payload.url)) {
         alert('Could not find a valid media URL yet.\n\nMake sure the media has finished loading or started playing, then click again.');
         return;
     }
+
     safeSendMessage({
         action: 'openInNewTab',
         url: payload.url,
         audioUrl: payload.audioUrl || null,
         posterUrl: payload.posterUrl || null,
+        postUrl: payload.postUrl || null,
         isVideo: Boolean(payload.isVideo),
         pageUrl: window.location.href
     });
@@ -205,6 +305,7 @@ function openViewer(payload) {
 function resolveMediaFresh(media, isVideo, callback) {
     const reqId = Math.random().toString(36).substring(2, 15);
     media.setAttribute('data-magic-id', reqId);
+    const domPostUrl = getPostUrlFromDOM(media);
 
     let resolved = false;
     const finish = (res) => {
@@ -216,15 +317,17 @@ function resolveMediaFresh(media, isVideo, callback) {
 
     const handler = (ev) => {
         if (!ev.data || ev.data.type !== 'magic_response_react_url_' + reqId) return;
-        if (ev.data.url && isUsableMediaUrl(ev.data.url)) {
+        const postUrl = ev.data.postUrl || domPostUrl || null;
+        if (ev.data.url && isUsableMediaUrl(ev.data.url) && (!isVideo || !isAudioOnlyUrl(ev.data.url))) {
             finish({
                 url: ev.data.url,
                 audioUrl: ev.data.audioUrl || null,
                 posterUrl: ev.data.posterUrl || (isVideo ? getPosterFromDOM(media) : null),
+                postUrl,
                 isVideo: isVideo
             });
         } else {
-            resolveMediaFallback(media, isVideo, finish);
+            resolveMediaFallback(media, isVideo, postUrl, ev.data.posterUrl || null, finish);
         }
     };
 
@@ -233,38 +336,39 @@ function resolveMediaFresh(media, isVideo, callback) {
 
     setTimeout(() => {
         if (!resolved) {
-            resolveMediaFallback(media, isVideo, finish);
+            resolveMediaFallback(media, isVideo, domPostUrl, null, finish);
         }
     }, 350);
 }
 
-function resolveMediaFallback(media, isVideo, callback) {
+function resolveMediaFallback(media, isVideo, postUrl, hintPosterUrl, callback) {
     if (!isVideo) {
         const url = media.tagName.toLowerCase() === 'video'
-            ? getPosterFromDOM(media)
+            ? (hintPosterUrl || getPosterFromDOM(media))
             : getHighResImageUrlFromDOM(media);
-        callback(url ? { url, audioUrl: null, posterUrl: null, isVideo: false } : null);
+        callback(url ? { url, audioUrl: null, posterUrl: null, postUrl, isVideo: false } : null);
         return;
     }
 
     const currentSrc = media.currentSrc || media.src || '';
-    const posterUrl = getPosterFromDOM(media);
+    const posterUrl = hintPosterUrl || getPosterFromDOM(media);
 
     // 1. Direct non-blob video source on element
-    if (isUsableMediaUrl(currentSrc)) {
-        callback({ url: currentSrc, audioUrl: null, posterUrl, isVideo: true });
+    if (isValidVideoCandidate(currentSrc)) {
+        callback({ url: currentSrc, audioUrl: null, posterUrl, postUrl, isVideo: true });
         return;
     }
 
     // 2. <source> child tag
     const sourceTag = media.querySelector ? media.querySelector('source') : null;
-    if (sourceTag && isUsableMediaUrl(sourceTag.src)) {
-        callback({ url: sourceTag.src, audioUrl: null, posterUrl, isVideo: true });
+    if (sourceTag && isValidVideoCandidate(sourceTag.src)) {
+        callback({ url: sourceTag.src, audioUrl: null, posterUrl, postUrl, isVideo: true });
         return;
     }
 
     // 3. Match by filename against page-intercepted URLs
     const platform = PlatformManager.getPlatform();
+    const section = platform && platform.getSection ? platform.getSection() : '';
     const recentPageUrls = Array.from(pageInterceptedVideoUrls);
     const filteredPage = platform.filterBackgroundUrls
         ? platform.filterBackgroundUrls(recentPageUrls, true)
@@ -275,15 +379,23 @@ function resolveMediaFallback(media, isVideo, callback) {
         const matches = filteredPage.filter(u => getFilenamePart(u) === currentName);
         const matchedBest = pickMostRecentVideoUrl(matches);
         if (matchedBest) {
-            callback({ url: matchedBest, audioUrl: null, posterUrl, isVideo: true });
+            callback({ url: matchedBest, audioUrl: null, posterUrl, postUrl, isVideo: true });
             return;
         }
     }
 
-    // 4. Most recent valid page-intercepted video URL
+    // On the Home Feed, Instagram preloads multiple Reels concurrently.
+    // Do NOT guess an unrelated preloaded stream from the network buffer;
+    // prompt the user to open the Reel directly instead.
+    if (section === 'feed') {
+        callback({ url: null, audioUrl: null, posterUrl, postUrl, missingVideo: true, isVideo: true });
+        return;
+    }
+
+    // 4. Most recent valid page-intercepted video URL (dedicated Reel/Post pages)
     const recentBest = pickMostRecentVideoUrl(filteredPage);
     if (recentBest) {
-        callback({ url: recentBest, audioUrl: null, posterUrl, isVideo: true });
+        callback({ url: recentBest, audioUrl: null, posterUrl, postUrl, isVideo: true });
         return;
     }
 
@@ -295,11 +407,11 @@ function resolveMediaFallback(media, isVideo, callback) {
                 : response.urls;
             const bgBest = pickMostRecentVideoUrl(filteredBg);
             if (bgBest) {
-                callback({ url: bgBest, audioUrl: null, posterUrl, isVideo: true });
+                callback({ url: bgBest, audioUrl: null, posterUrl, postUrl, isVideo: true });
                 return;
             }
         }
-        callback(null);
+        callback({ url: null, audioUrl: null, posterUrl, postUrl, missingVideo: true, isVideo: true });
     });
 }
 
@@ -346,7 +458,6 @@ function injectDownloadButtons() {
                 const iconSize = Math.round(16 * scale);
 
                 // Primary Button: Open Video/Image in embedded viewer tab
-                // Always visible from creation so overlay container width never jumps
                 const openBtn = document.createElement('button');
                 openBtn.className = 'magic-open-btn';
                 openBtn.type = 'button';
@@ -365,12 +476,15 @@ function injectDownloadButtons() {
                 openBtn.addEventListener('click', (e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    // Resolve fresh on click so recycled Reels <video> nodes never open stale videos
                     resolveMediaFresh(media, isVideo, (result) => {
                         if (result && result.url) {
                             openViewer(result);
                         } else if (isVideo) {
-                            alert('Could not find the video URL yet.\n\nMake sure the reel has started playing, then click again.');
+                            openViewer({
+                                missingVideo: true,
+                                postUrl: (result && result.postUrl) || getPostUrlFromDOM(media),
+                                posterUrl: (result && result.posterUrl) || getPosterFromDOM(media)
+                            });
                         } else {
                             alert('Could not find a high-resolution image URL for this item.');
                         }
@@ -399,7 +513,7 @@ function injectDownloadButtons() {
                     e.stopPropagation();
                     resolveMediaFresh(media, false, (result) => {
                         if (result && result.url) {
-                            openViewer({ url: result.url, isVideo: false });
+                            openViewer({ url: result.url, isVideo: false, postUrl: result.postUrl });
                         } else {
                             alert('No cover image available for this media.');
                         }

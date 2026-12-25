@@ -126,12 +126,49 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
             return ['profile_posts', 'profile_reels', 'profile_tagged', 'profile_reposts', 'profile_saved'].includes(section);
         },
 
+        // --- Poster-over-Video Dedup Helper ---
+        isPosterForVisibleVideo(img) {
+            if (!img || img.tagName.toLowerCase() !== 'img') return false;
+            const imgRect = img.getBoundingClientRect();
+            const imgArea = imgRect.width * imgRect.height;
+            if (imgArea <= 0) return false;
+
+            const container = img.closest('li, article, [role="dialog"]') ||
+                (img.parentElement && img.parentElement.parentElement);
+            if (!container) return false;
+
+            const videos = container.querySelectorAll('video');
+            for (const v of videos) {
+                if (!v.isConnected) continue;
+                const vRect = v.getBoundingClientRect();
+                if (vRect.width < 100 || vRect.height < 100) continue;
+                const vArea = vRect.width * vRect.height;
+
+                const interLeft = Math.max(imgRect.left, vRect.left);
+                const interTop = Math.max(imgRect.top, vRect.top);
+                const interRight = Math.min(imgRect.right, vRect.right);
+                const interBottom = Math.min(imgRect.bottom, vRect.bottom);
+                const interW = interRight - interLeft;
+                const interH = interBottom - interTop;
+                if (interW <= 0 || interH <= 0) continue;
+
+                const interArea = interW * interH;
+                if (interArea / Math.min(imgArea, vArea) >= 0.45) {
+                    return true;
+                }
+            }
+            return false;
+        },
+
         // --- Corner Placement Config Per Section ---
         getPlatformConfig() {
             const section = this.getSection();
 
             if (section === 'modal') {
                 return { preferredCorners: ['top-left', 'bottom-left', 'top-right'], padding: 14 };
+            }
+            if (section === 'feed') {
+                return { preferredCorners: ['top-left'], padding: 12, lockCorner: true };
             }
             if (section === 'reels') {
                 return { preferredCorners: ['top-left'], padding: 14, lockCorner: true };
@@ -231,6 +268,7 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
 
                 if (rect.width < 90 || rect.height < 90) return true;
                 if (naturalW < 90 || naturalH < 90) return true;
+                if (tagName === 'img' && this.isPosterForVisibleVideo(media)) return true;
 
                 const inComments = media.closest('ul:not([class*="carousel" i]), [aria-label*="comment" i], [role="log"]');
                 if (inComments) {
@@ -319,6 +357,7 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
             if (section === 'feed') {
                 if (media.closest('[role="menu"], [aria-label*="stories" i], header')) return true;
                 if (rect.width < 80 || rect.height < 80) return true;
+                if (tagName === 'img' && this.isPosterForVisibleVideo(media)) return true;
                 if (media.closest('article')) {
                     return rect.width < 150;
                 }
@@ -328,6 +367,7 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
             if (section === 'post_standalone') {
                 if (rect.width < 80 || rect.height < 80) return true;
                 if (naturalW < 80 || naturalH < 80) return true;
+                if (tagName === 'img' && this.isPosterForVisibleVideo(media)) return true;
                 const inComments = media.closest('ul:not([class*="carousel" i]), [aria-label*="comment" i], [role="log"]');
                 if (inComments) {
                     const isCarouselSlide = media.closest('li[tabindex], li[class*="carousel" i], ul > li:only-child');
@@ -344,6 +384,7 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
                 const isCentered = rect.left <= screenCenterX && rect.right >= screenCenterX;
                 if (!isCentered) return true;
                 if (rect.width < 200) return true;
+                if (tagName === 'img' && this.isPosterForVisibleVideo(media)) return true;
                 return false;
             }
 
@@ -352,6 +393,7 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
                 if (media.closest('[role="list"], [role="listbox"], [role="navigation"]')) return true;
                 const style = window.getComputedStyle(media);
                 if (style.borderRadius && (style.borderRadius.includes('50%') || parseInt(style.borderRadius, 10) > 30)) return true;
+                if (tagName === 'img' && this.isPosterForVisibleVideo(media)) return true;
                 return false;
             }
 
@@ -363,6 +405,7 @@ window.ToystallerPlatforms = window.ToystallerPlatforms || {};
                 return rect.width < 120 || rect.height < 120;
             }
 
+            if (tagName === 'img' && this.isPosterForVisibleVideo(media)) return true;
             if (naturalW >= 150 && naturalH >= 150 && rect.width >= 100 && rect.height >= 100) return false;
             return true;
         },

@@ -1,7 +1,8 @@
 // page_interceptor.js
 // Runs in the MAIN page context. Intercepts fetch/XHR and SSR JSON payloads,
-// indexes Instagram media by shortcode/pk, parses DASH manifests, and provides
-// accurate single-item React Fiber extraction so Reels never open the wrong video.
+// indexes Instagram media by shortcode/pk/poster-asset-key, parses DASH manifests
+// namespace-safely, filters out audio-only streams, and provides accurate
+// single-item React Fiber extraction so Reels never open the wrong video.
 
 (function () {
     'use strict';
@@ -10,13 +11,14 @@
 
     const MAX_RECENT_VIDEOS = 100;
     const LIST_KEYS = new Set(['edges', 'items', 'clips', 'nodes', 'reels_media', 'feed_items', 'suggested_users', 'xdt_api__v1__clips__home__connection_v2']);
-    const SHORTCODE_REGEX = /\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]{5,})/;
+    const SHORTCODE_REGEX = /\/(reel|reels|p|tv)\/([A-Za-z0-9_-]{5,})/;
 
     // Structured media caches
     const mediaByCode = new Map();
     const mediaByPk = new Map();
+    const mediaByAssetKey = new Map();
     const recentVideos = [];
-    let ssrScriptsScanned = false;
+    const scannedSsrScripts = new WeakSet();
 
     const getPlatform = () => {
         return (window.ToystallerPlatforms && window.ToystallerPlatforms['instagram']) || {};
@@ -40,8 +42,30 @@
         return true;
     }
 
+    function isAudioOnlyUrl(url) {
+        if (!url || typeof url !== 'string') return false;
+        const lower = url.toLowerCase();
+        if (lower.includes('.m4a') || lower.includes('mime=audio') ||
+            lower.includes('heaac') || lower.includes('dash_audio') ||
+            lower.includes('_audio')) {
+            return true;
+        }
+        try {
+            const parsed = new URL(url);
+            const efg = parsed.searchParams.get('efg');
+            if (efg) {
+                const decoded = atob(efg.replace(/-/g, '+').replace(/_/g, '/')).toLowerCase();
+                if ((decoded.includes('audio') || decoded.includes('heaac')) && !decoded.includes('video')) {
+                    return true;
+                }
+            }
+        } catch (e) {}
+        return false;
+    }
+
     function isVideoUrl(url) {
         if (!isUsableHttpUrl(url)) return false;
+        if (isAudioOnlyUrl(url)) return false;
         const lower = url.toLowerCase();
         if (lower.includes('.jpg') || lower.includes('.jpeg') || lower.includes('.png') || lower.includes('.webp') || lower.includes('/image/')) {
             return false;
@@ -52,6 +76,26 @@
             (lower.includes('cdninstagram.com') && lower.includes('video'));
     }
 
+    function extractAssetKeyFromUrl(urlStr) {
+        if (!urlStr || typeof urlStr !== 'string') return null;
+        try {
+            const pathname = new URL(urlStr).pathname;
+            const last = pathname.split('/').pop() || '';
+            const stem = last.replace(/\.(jpg|jpeg|png|webp|heic|mp4|m4v|webm)$/i, '');
+            if (stem && stem.length >= 10) return stem;
+        } catch (e) {}
+        return null;
+    }
+
+    function getElementsByLocalName(parent, tagName) {
+        const direct = parent.getElementsByTagName(tagName);
+        if (direct && direct.length > 0) return direct;
+        if (parent.getElementsByTagNameNS) {
+            return parent.getElementsByTagNameNS('*', tagName);
+        }
+        return [];
+    }
+
     function parseDashManifest(xmlStr) {
         if (!xmlStr || typeof xmlStr !== 'string' || !xmlStr.includes('<MPD')) {
             return { videoUrl: null, audioUrl: null };
@@ -59,24 +103,27 @@
         try {
             const parser = new DOMParser();
             const doc = parser.parseFromString(xmlStr, 'application/xml');
-            if (doc.querySelector('parsererror')) return { videoUrl: null, audioUrl: null };
+            if (getElementsByLocalName(doc, 'parsererror').length > 0) {
+                return { videoUrl: null, audioUrl: null };
+            }
 
             let bestVideo = null;
             let bestVideoScore = -1;
             let bestAudio = null;
             let bestAudioBandwidth = -1;
 
-            const adaptationSets = doc.querySelectorAll('AdaptationSet');
+            const adaptationSets = getElementsByLocalName(doc, 'AdaptationSet');
             for (const set of adaptationSets) {
                 const contentType = (set.getAttribute('contentType') || '').toLowerCase();
                 const mimeType = (set.getAttribute('mimeType') || '').toLowerCase();
                 const isVideoSet = contentType === 'video' || mimeType.startsWith('video/');
                 const isAudioSet = contentType === 'audio' || mimeType.startsWith('audio/');
 
-                const reps = set.querySelectorAll('Representation');
+                const reps = getElementsByLocalName(set, 'Representation');
                 for (const rep of reps) {
                     const repMime = (rep.getAttribute('mimeType') || mimeType).toLowerCase();
-                    const baseEl = rep.querySelector('BaseURL');
+                    const baseEls = getElementsByLocalName(rep, 'BaseURL');
+                    const baseEl = baseEls && baseEls.length > 0 ? baseEls[0] : null;
                     const baseUrl = baseEl ? cleanUrl(baseEl.textContent) : '';
                     if (!isUsableHttpUrl(baseUrl)) continue;
 
@@ -84,16 +131,16 @@
                     const width = parseInt(rep.getAttribute('width') || '0', 10) || 0;
                     const height = parseInt(rep.getAttribute('height') || '0', 10) || 0;
 
-                    if (isVideoSet || repMime.startsWith('video/')) {
+                    if (isAudioSet || repMime.startsWith('audio/') || isAudioOnlyUrl(baseUrl)) {
+                        if (bandwidth >= bestAudioBandwidth) {
+                            bestAudioBandwidth = bandwidth;
+                            bestAudio = baseUrl;
+                        }
+                    } else if (isVideoSet || repMime.startsWith('video/')) {
                         const score = (Math.max(width, height) * 1000000) + bandwidth;
                         if (score > bestVideoScore) {
                             bestVideoScore = score;
                             bestVideo = baseUrl;
-                        }
-                    } else if (isAudioSet || repMime.startsWith('audio/')) {
-                        if (bandwidth >= bestAudioBandwidth) {
-                            bestAudioBandwidth = bandwidth;
-                            bestAudio = baseUrl;
                         }
                     }
                 }
@@ -135,6 +182,26 @@
         return null;
     }
 
+    function collectPosterKeysFromItem(obj) {
+        const keys = new Set();
+        const addUrl = (u) => {
+            const k = extractAssetKeyFromUrl(u);
+            if (k) keys.add(k);
+        };
+        if (obj.image_versions2 && Array.isArray(obj.image_versions2.candidates)) {
+            for (const c of obj.image_versions2.candidates) {
+                if (c && c.url) addUrl(c.url);
+            }
+        }
+        if (typeof obj.display_url === 'string') addUrl(obj.display_url);
+        if (Array.isArray(obj.display_resources)) {
+            for (const r of obj.display_resources) {
+                if (r && r.src) addUrl(r.src);
+            }
+        }
+        return keys;
+    }
+
     function extractBestVideoFromItem(obj) {
         if (!obj || typeof obj !== 'object') return { videoUrl: null, audioUrl: null };
 
@@ -143,7 +210,11 @@
 
         // 1. Progressive video_versions (contains muxed audio + video)
         if (Array.isArray(obj.video_versions) && obj.video_versions.length > 0) {
-            const valid = obj.video_versions.filter(v => v && isUsableHttpUrl(v.url) && !v.url.toLowerCase().includes('bytestart'));
+            const valid = obj.video_versions.filter(v =>
+                v && isUsableHttpUrl(v.url) &&
+                !v.url.toLowerCase().includes('bytestart') &&
+                !isAudioOnlyUrl(v.url)
+            );
             if (valid.length > 0) {
                 valid.sort((a, b) => ((b.height || 0) * (b.width || 0)) - ((a.height || 0) * (a.width || 0)));
                 videoUrl = cleanUrl(valid[0].url);
@@ -154,8 +225,9 @@
         if (!videoUrl) {
             const directFields = ['video_url', 'videoUrl', 'playback_url', 'progressiveUrl', 'streamingUrl'];
             for (const field of directFields) {
-                if (typeof obj[field] === 'string' && isUsableHttpUrl(obj[field])) {
-                    videoUrl = cleanUrl(obj[field]);
+                const candidate = obj[field];
+                if (typeof candidate === 'string' && isUsableHttpUrl(candidate) && !isAudioOnlyUrl(candidate)) {
+                    videoUrl = cleanUrl(candidate);
                     break;
                 }
             }
@@ -165,7 +237,7 @@
         const dashStr = obj.video_dash_manifest || (obj.dash_info && obj.dash_info.video_dash_manifest);
         if (typeof dashStr === 'string' && dashStr.includes('<MPD')) {
             const dash = parseDashManifest(dashStr);
-            if (!videoUrl && dash.videoUrl) {
+            if (!videoUrl && dash.videoUrl && !isAudioOnlyUrl(dash.videoUrl)) {
                 videoUrl = dash.videoUrl;
                 audioUrl = dash.audioUrl;
             }
@@ -175,7 +247,7 @@
     }
 
     function recordRecentVideo(videoUrl, audioUrl) {
-        if (!videoUrl || videoUrl.toLowerCase().includes('bytestart')) return;
+        if (!videoUrl || videoUrl.toLowerCase().includes('bytestart') || isAudioOnlyUrl(videoUrl)) return;
         const existingIdx = recentVideos.findIndex(v => v.url === videoUrl);
         if (existingIdx !== -1) recentVideos.splice(existingIdx, 1);
         recentVideos.push({ url: videoUrl, audioUrl: audioUrl || null, timestamp: Date.now() });
@@ -184,15 +256,21 @@
         }
     }
 
-    function upsertMediaCache(code, pk, entry) {
+    function upsertMediaCache(code, pk, entry, posterKeys) {
         if (!entry.videoUrl && !entry.posterUrl) return;
         const now = Date.now();
+        const record = {
+            videoUrl: entry.videoUrl || null,
+            audioUrl: entry.videoUrl ? (entry.audioUrl || null) : null,
+            posterUrl: entry.posterUrl || null,
+            updatedAt: now
+        };
         if (code) {
             const prev = mediaByCode.get(code) || {};
             mediaByCode.set(code, {
-                videoUrl: entry.videoUrl || prev.videoUrl || null,
-                audioUrl: entry.videoUrl ? (entry.audioUrl || null) : (prev.audioUrl || null),
-                posterUrl: entry.posterUrl || prev.posterUrl || null,
+                videoUrl: record.videoUrl || prev.videoUrl || null,
+                audioUrl: record.videoUrl ? record.audioUrl : (prev.audioUrl || null),
+                posterUrl: record.posterUrl || prev.posterUrl || null,
                 updatedAt: now
             });
         }
@@ -200,11 +278,16 @@
             const key = String(pk);
             const prev = mediaByPk.get(key) || {};
             mediaByPk.set(key, {
-                videoUrl: entry.videoUrl || prev.videoUrl || null,
-                audioUrl: entry.videoUrl ? (entry.audioUrl || null) : (prev.audioUrl || null),
-                posterUrl: entry.posterUrl || prev.posterUrl || null,
+                videoUrl: record.videoUrl || prev.videoUrl || null,
+                audioUrl: record.videoUrl ? record.audioUrl : (prev.audioUrl || null),
+                posterUrl: record.posterUrl || prev.posterUrl || null,
                 updatedAt: now
             });
+        }
+        if (entry.videoUrl && posterKeys && posterKeys.size > 0) {
+            for (const assetKey of posterKeys) {
+                mediaByAssetKey.set(assetKey, record);
+            }
         }
     }
 
@@ -231,8 +314,9 @@
             const { videoUrl, audioUrl } = extractBestVideoFromItem(obj);
             const posterUrl = extractBestPosterFromItem(obj);
             if (videoUrl || posterUrl) {
-                if (code || pk) {
-                    upsertMediaCache(code, pk, { videoUrl, audioUrl, posterUrl });
+                const posterKeys = videoUrl ? collectPosterKeysFromItem(obj) : null;
+                if (code || pk || (posterKeys && posterKeys.size > 0)) {
+                    upsertMediaCache(code, pk, { videoUrl, audioUrl, posterUrl }, posterKeys);
                 }
                 if (videoUrl) {
                     recordRecentVideo(videoUrl, audioUrl);
@@ -268,13 +352,15 @@
         }, '*');
     }
 
+    // Incremental SSR scan using WeakSet so newly streamed Relay JSON scripts are picked up
     function scanSsrScripts() {
-        if (ssrScriptsScanned) return;
-        ssrScriptsScanned = true;
         try {
             const scripts = document.querySelectorAll('script[type="application/json"]');
             const found = new Set();
             for (const script of scripts) {
+                if (scannedSsrScripts.has(script)) continue;
+                scannedSsrScripts.add(script);
+
                 const text = script.textContent;
                 if (!text || text.length < 40) continue;
                 if (!text.includes('video_versions') && !text.includes('video_url') &&
@@ -340,38 +426,105 @@
     PatchedXHR.prototype = OriginalXHR.prototype;
     window.XMLHttpRequest = PatchedXHR;
 
-    // Extract shortcode specifically scoped to this media element
-    function getShortcodeForElement(el) {
+    function extractUniquePostInfo(scopeEl) {
+        if (!scopeEl || !scopeEl.querySelectorAll) return null;
+        const links = scopeEl.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"], a[href*="/tv/"]');
+        const found = new Map();
+        for (const a of links) {
+            const href = a.getAttribute('href') || '';
+            const m = href.match(SHORTCODE_REGEX);
+            if (m && m[2]) {
+                const kind = m[1] === 'reels' ? 'reel' : m[1];
+                if (!found.has(m[2])) {
+                    found.set(m[2], `https://www.instagram.com/${kind}/${m[2]}/`);
+                }
+            }
+        }
+        if (found.size === 1) {
+            const [[code, postUrl]] = found.entries();
+            return { code, postUrl };
+        }
+        return null;
+    }
+
+    function getPostInfoForElement(el) {
+        if (!el) return { code: null, postUrl: null };
+
+        // 1. Check enclosing carousel slide first
+        const slideLi = el.closest ? el.closest('li') : null;
+        if (slideLi) {
+            const liInfo = extractUniquePostInfo(slideLi);
+            if (liInfo) return liInfo;
+        }
+
+        // 2. Check enclosing article or modal dialog (handles multiple links sharing the same shortcode)
+        const postContainer = el.closest ? el.closest('article, [role="dialog"]') : null;
+        if (postContainer) {
+            const postInfo = extractUniquePostInfo(postContainer);
+            if (postInfo) return postInfo;
+        }
+
+        // 3. Walk up ancestors (up to 12 levels, stopping before [role="main"])
         let node = el;
-        for (let depth = 0; node && node !== document.body && node !== document.documentElement && depth < 10; depth++) {
+        for (let depth = 0; node && node !== document.body && node !== document.documentElement && depth < 12; depth++) {
             const role = (node.getAttribute && node.getAttribute('role') || '').toLowerCase();
             if (role === 'main') break;
 
             if (node.tagName && node.tagName.toLowerCase() === 'a') {
                 const href = node.getAttribute('href') || '';
                 const m = href.match(SHORTCODE_REGEX);
-                if (m && m[1]) return m[1];
+                if (m && m[2]) {
+                    const kind = m[1] === 'reels' ? 'reel' : m[1];
+                    return { code: m[2], postUrl: `https://www.instagram.com/${kind}/${m[2]}/` };
+                }
             }
 
-            if (node.querySelector) {
-                // Only inspect a link if this container is tightly scoped (not a giant feed list)
-                const links = node.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"], a[href*="/tv/"]');
-                if (links.length === 1) {
-                    const href = links[0].getAttribute('href') || '';
-                    const m = href.match(SHORTCODE_REGEX);
-                    if (m && m[1]) return m[1];
-                }
-                if (links.length > 3) {
-                    break;
-                }
-            }
+            const info = extractUniquePostInfo(node);
+            if (info) return info;
 
             node = node.parentElement;
         }
 
+        // 4. Fallback to current URL path
         const pathMatch = window.location.pathname.match(SHORTCODE_REGEX);
-        if (pathMatch && pathMatch[1]) return pathMatch[1];
-        return null;
+        if (pathMatch && pathMatch[2]) {
+            const kind = pathMatch[1] === 'reels' ? 'reel' : pathMatch[1];
+            return { code: pathMatch[2], postUrl: `https://www.instagram.com/${kind}/${pathMatch[2]}/` };
+        }
+
+        return { code: null, postUrl: null };
+    }
+
+    function findNearbyPosterAssetKeys(el) {
+        const keys = new Set();
+        const addUrl = (u) => {
+            const k = extractAssetKeyFromUrl(u);
+            if (k) keys.add(k);
+        };
+
+        if (el.getAttribute) {
+            const p = el.getAttribute('poster');
+            if (p) addUrl(p);
+        }
+
+        const scope = el.closest ? (el.closest('li, article, [role="dialog"]') || el.parentElement) : el.parentElement;
+        if (scope && scope.querySelectorAll) {
+            const elRect = el.getBoundingClientRect();
+            const imgs = scope.querySelectorAll('img');
+            for (const img of imgs) {
+                const iRect = img.getBoundingClientRect();
+                if (iRect.width < 100 || iRect.height < 100) continue;
+                // Only match imgs roughly overlapping this video element
+                if (elRect.width > 0 && elRect.height > 0) {
+                    const interW = Math.min(elRect.right, iRect.right) - Math.max(elRect.left, iRect.left);
+                    const interH = Math.min(elRect.bottom, iRect.bottom) - Math.max(elRect.top, iRect.top);
+                    if (interW <= 0 || interH <= 0) continue;
+                }
+                if (img.currentSrc) addUrl(img.currentSrc);
+                if (img.src) addUrl(img.src);
+            }
+        }
+        return keys;
     }
 
     function extractMediaResult(obj, isVideoContext) {
@@ -385,7 +538,6 @@
         return null;
     }
 
-    // Single-item React object scanner that refuses to blindly grab from multi-item feed arrays
     function searchSingleItemObject(obj, targetCode, isVideoContext, seen = new Set(), depth = 0) {
         if (depth > 8 || !obj || typeof obj !== 'object') return null;
         if (seen.has(obj)) return null;
@@ -393,13 +545,11 @@
 
         if (Array.isArray(obj)) {
             if (!targetCode) {
-                // Only traverse single-item arrays when no shortcode is known
                 if (obj.length === 1) {
                     return searchSingleItemObject(obj[0], targetCode, isVideoContext, seen, depth + 1);
                 }
                 return null;
             }
-            // With a known shortcode, only enter matching items
             for (let i = 0; i < obj.length; i++) {
                 const item = obj[i];
                 if (item && typeof item === 'object') {
@@ -415,12 +565,10 @@
 
         const objCode = obj.code || obj.shortcode || null;
 
-        // If this object has a DIFFERENT shortcode than the target, skip it entirely
         if (targetCode && objCode && objCode !== targetCode) {
             return null;
         }
 
-        // Direct extraction if object carries media fields
         const direct = extractMediaResult(obj, isVideoContext);
         if (direct) {
             if (!targetCode || !objCode || objCode === targetCode) {
@@ -428,7 +576,6 @@
             }
         }
 
-        // Also allow matching inside a `media` or `node` wrapper
         const keys = Object.keys(obj);
         for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
@@ -441,6 +588,7 @@
             if (LIST_KEYS.has(key) && Array.isArray(val) && !targetCode) {
                 continue;
             }
+            // Support direct single-item wrappers
             const nested = searchSingleItemObject(val, targetCode, isVideoContext, seen, depth + 1);
             if (nested) return nested;
         }
@@ -472,24 +620,24 @@
     }
 
     function extractMediaFromReact(el, isVideoContext) {
-        if (!el) return null;
-        const targetCode = getShortcodeForElement(el);
+        if (!el) return { url: null, audioUrl: null, posterUrl: null, postUrl: null };
+        const { code: targetCode, postUrl } = getPostInfoForElement(el);
 
         // Step A: Walk up the element's own React Fiber return chain (up to 30 hops)
         let fiber = getFiberForElement(el);
         for (let hop = 0; fiber && hop < 30; hop++) {
             if (fiber.memoizedProps) {
                 const hit = searchSingleItemObject(fiber.memoizedProps, targetCode, isVideoContext);
-                if (hit) return hit;
+                if (hit) return { ...hit, postUrl };
             }
             if (fiber.memoizedState && fiber.memoizedState.memoizedState && typeof fiber.memoizedState.memoizedState === 'object') {
                 const hit = searchSingleItemObject(fiber.memoizedState.memoizedState, targetCode, isVideoContext);
-                if (hit) return hit;
+                if (hit) return { ...hit, postUrl };
             }
             fiber = fiber.return;
         }
 
-        // Step B: Exact lookup in indexed media cache by shortcode
+        // Step B: Incremental SSR scan + exact lookup in mediaByCode
         if (targetCode) {
             let cached = mediaByCode.get(targetCode);
             if (!cached) {
@@ -498,52 +646,67 @@
             }
             if (cached) {
                 if (isVideoContext && cached.videoUrl) {
-                    return { url: cached.videoUrl, audioUrl: cached.audioUrl || null, posterUrl: cached.posterUrl || null };
+                    return { url: cached.videoUrl, audioUrl: cached.audioUrl || null, posterUrl: cached.posterUrl || null, postUrl };
                 }
                 if (!isVideoContext && cached.posterUrl) {
-                    return { url: cached.posterUrl, audioUrl: null, posterUrl: cached.posterUrl };
+                    return { url: cached.posterUrl, audioUrl: null, posterUrl: cached.posterUrl, postUrl };
                 }
             }
         }
 
-        // Step C: Limited DOM parent walk (max 6 levels to stay inside the single post/reel card)
+        // Step C: Match video via nearby poster image asset key
+        if (isVideoContext) {
+            scanSsrScripts();
+            const posterKeys = findNearbyPosterAssetKeys(el);
+            for (const assetKey of posterKeys) {
+                const cachedByAsset = mediaByAssetKey.get(assetKey);
+                if (cachedByAsset && cachedByAsset.videoUrl) {
+                    return {
+                        url: cachedByAsset.videoUrl,
+                        audioUrl: cachedByAsset.audioUrl || null,
+                        posterUrl: cachedByAsset.posterUrl || null,
+                        postUrl
+                    };
+                }
+            }
+        }
+
+        // Step D: Limited DOM parent walk (max 6 levels)
         let current = el;
         for (let i = 0; i < 6 && current && current !== document.body; i++) {
             const props = getPropsForElement(current);
             if (props) {
                 const hit = searchSingleItemObject(props, targetCode, isVideoContext);
-                if (hit) return hit;
+                if (hit) return { ...hit, postUrl };
             }
             current = current.parentElement;
         }
 
-        return null;
+        return { url: null, audioUrl: null, posterUrl: null, postUrl };
     }
 
-    // Initial passive SSR scan once DOM is ready
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', () => setTimeout(scanSsrScripts, 300), { once: true });
     } else {
         setTimeout(scanSsrScripts, 300);
     }
 
-    // Handle URL lookup requests from content_script.js
     window.addEventListener('message', (e) => {
         if (!e.data || e.data.type !== 'magic_get_react_url' || !e.data.id) return;
         const id = e.data.id;
         const isVideo = e.data.isVideo !== undefined ? e.data.isVideo : true;
         const el = document.querySelector(`[data-magic-id="${id}"]`);
 
-        let result = null;
-        if (el) {
-            result = extractMediaFromReact(el, isVideo);
-        }
+        const result = el
+            ? extractMediaFromReact(el, isVideo)
+            : { url: null, audioUrl: null, posterUrl: null, postUrl: null };
 
         window.postMessage({
             type: 'magic_response_react_url_' + id,
-            url: result ? result.url : null,
-            audioUrl: result ? result.audioUrl : null,
-            posterUrl: result ? result.posterUrl : null
+            url: result.url || null,
+            audioUrl: result.audioUrl || null,
+            posterUrl: result.posterUrl || null,
+            postUrl: result.postUrl || null
         }, '*');
     });
 })();

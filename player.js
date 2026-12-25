@@ -11,6 +11,8 @@
     const explicitType = (params.get('type') || '').toLowerCase();
     const audioUrl = params.get('audio');
     const posterUrl = params.get('poster');
+    const postUrl = params.get('postUrl');
+    const missing = params.get('missing') === '1';
 
     const playerStage = document.getElementById('playerStage');
     const videoPlayer = document.getElementById('videoPlayer');
@@ -21,7 +23,10 @@
     const videoControlsRow = document.getElementById('videoControlsRow');
     const imageControlsRow = document.getElementById('imageControlsRow');
     const errorPanel = document.getElementById('errorPanel');
+    const errorPoster = document.getElementById('errorPoster');
+    const errorTitle = document.getElementById('errorTitle');
     const errorMessage = document.getElementById('errorMessage');
+    const errorOpenPostBtn = document.getElementById('errorOpenPostBtn');
     const errorDlBtn = document.getElementById('errorDlBtn');
     const errorDirectLink = document.getElementById('errorDirectLink');
     const unmuteBanner = document.getElementById('unmuteBanner');
@@ -74,7 +79,52 @@
     const statusToast = document.getElementById('statusToast');
     const statusToastText = document.getElementById('statusToastText');
 
-    if (!mediaUrl) {
+    // Missing video stream from Home Feed: show clear prompt to open Reel directly
+    if (missing || !mediaUrl) {
+        if (missing) {
+            videoPlayer.style.display = 'none';
+            imageViewer.style.display = 'none';
+            controlsBar.style.display = 'none';
+            unmuteBanner.style.display = 'none';
+            rotateLeftBtn.style.display = 'none';
+            rotateRightBtn.style.display = 'none';
+            resetRotateBtn.style.display = 'none';
+            fullscreenBtn.style.display = 'none';
+            dlBtn.style.display = 'none';
+            dlAudioBtn.style.display = 'none';
+            copyBtn.style.display = 'none';
+
+            if (posterUrl && errorPoster) {
+                errorPoster.src = posterUrl;
+                errorPoster.style.display = 'block';
+            }
+            if (errorTitle) {
+                errorTitle.textContent = 'Open this Reel directly to watch and download';
+            }
+            if (errorMessage) {
+                errorMessage.textContent = postUrl
+                    ? 'Instagram did not expose the full video stream on the Home Feed for this Reel. Open the Reel on its own page, then click the Toystaller button there to load the HD video.'
+                    : 'Instagram did not expose the full video stream on the Home Feed for this Reel. Click the Reel on Instagram to open its own page, then click the Toystaller button there to load the HD video.';
+            }
+            if (errorOpenPostBtn && postUrl) {
+                errorOpenPostBtn.href = postUrl;
+                errorOpenPostBtn.style.display = 'inline-flex';
+            }
+            if (errorDlBtn) errorDlBtn.style.display = 'none';
+            if (errorDirectLink) errorDirectLink.style.display = 'none';
+            if (errorPanel) errorPanel.style.display = 'flex';
+            if (resText) {
+                resText.textContent = 'Open Reel page to load video';
+                resText.style.color = '#d8dbe0';
+            }
+            if (qualityPill) qualityPill.style.display = 'none';
+            if (rotationStatus) rotationStatus.style.display = 'none';
+            if (audioSep) audioSep.style.display = 'none';
+            if (audioStatusText) audioStatusText.style.display = 'none';
+            if (shortcutHint) shortcutHint.textContent = 'Home Feed did not include a direct video stream';
+            return;
+        }
+
         document.body.innerHTML = `
             <div style="color:#e4e6eb;font-family:sans-serif;text-align:center;margin-top:28vh;padding:0 20px;">
                 <h2 style="margin-bottom:10px;">No media link specified</h2>
@@ -404,15 +454,36 @@
     // Error panel setup
     errorDirectLink.href = mediaUrl;
     errorDlBtn.addEventListener('click', triggerPrimaryDownload);
+    if (errorOpenPostBtn && postUrl) {
+        errorOpenPostBtn.href = postUrl;
+    }
 
-    function showError(msg) {
+    function showVideoUnavailablePrompt(msg, titleText = 'Could not load video directly') {
+        videoPlayer.pause();
         videoPlayer.style.display = 'none';
         imageViewer.style.display = 'none';
         controlsBar.style.display = 'none';
+        unmuteBanner.style.display = 'none';
+        if (posterUrl && errorPoster) {
+            errorPoster.src = posterUrl;
+            errorPoster.style.display = 'block';
+        }
+        if (errorTitle) errorTitle.textContent = titleText;
         errorMessage.textContent = msg;
+        if (errorOpenPostBtn && postUrl) {
+            errorOpenPostBtn.href = postUrl;
+            errorOpenPostBtn.style.display = 'inline-flex';
+            errorDlBtn.className = 'btn btn-secondary';
+        } else {
+            errorDlBtn.className = 'btn btn-primary';
+        }
         errorPanel.style.display = 'flex';
         resText.textContent = 'Preview unavailable';
         resText.style.color = '#ff7675';
+    }
+
+    function showError(msg) {
+        showVideoUnavailablePrompt(msg, 'Media preview could not load');
     }
 
     // Wire header actions
@@ -554,18 +625,28 @@
         videoPlayer.addEventListener('loadedmetadata', () => {
             const w = videoPlayer.videoWidth;
             const h = videoPlayer.videoHeight;
-            if (w && h) {
-                const { tag, pill } = formatQualityLabel(w, h);
-                resText.textContent = `${w} × ${h} (${tag})`;
-                qualityPill.textContent = pill;
+            if (!w || !h) {
+                showVideoUnavailablePrompt(
+                    'This stream loaded without video frames (audio-only or restricted on the Home Feed). Open the Reel on its own page to extract the full HD video.',
+                    'Open this Reel directly to load video'
+                );
+                return;
             }
+            const { tag, pill } = formatQualityLabel(w, h);
+            resText.textContent = `${w} × ${h} (${tag})`;
+            qualityPill.textContent = pill;
             timeDisplay.textContent = `${formatTime(0)} / ${formatTime(videoPlayer.duration)}`;
             updateMediaLayout(true);
             revealControlsTemporarily();
         });
 
         videoPlayer.addEventListener('error', () => {
-            showError('Instagram CDN restricted inline video playback. Click "Download File" to save the MP4, or open the direct CDN link.');
+            showVideoUnavailablePrompt(
+                postUrl
+                    ? 'Instagram CDN restricted inline video playback. Open the Reel on its own page to extract the full HD video, or try downloading the file.'
+                    : 'Instagram CDN restricted inline video playback. Click "Download File" to save the MP4, or open the direct CDN link.',
+                'Could not load video directly'
+            );
         });
 
         // Try autoplay; fall back to muted autoplay with unmute button if blocked

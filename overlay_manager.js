@@ -306,9 +306,12 @@ class OverlayManager {
     _show(entry) {
         if (!entry || !entry.container) return;
         clearTimeout(this.hideTimeout);
-        if (this.activeEntry && this.activeEntry !== entry) {
-            this._hide(this.activeEntry);
+        for (const other of this.overlays.values()) {
+            if (other !== entry) {
+                this._hide(other, true);
+            }
         }
+        entry.container.style.transition = 'opacity 0.15s ease, visibility 0.15s ease';
         entry.container.style.display = 'flex';
         entry.container.style.opacity = '1';
         entry.container.style.visibility = 'visible';
@@ -316,8 +319,16 @@ class OverlayManager {
         this.activeEntry = entry;
     }
 
-    _hide(entry) {
+    _hide(entry, immediate = false) {
         if (!entry || !entry.container) return;
+        if (immediate) {
+            entry.container.style.transition = 'none';
+            entry.container.style.opacity = '0';
+            entry.container.style.visibility = 'hidden';
+            entry.container.style.pointerEvents = 'none';
+            return;
+        }
+        entry.container.style.transition = 'opacity 0.15s ease, visibility 0.15s ease';
         entry.container.style.opacity = '0';
         entry.container.style.visibility = 'hidden';
         entry.container.style.pointerEvents = 'none';
@@ -376,6 +387,9 @@ class OverlayManager {
                 return;
             }
             if (curPlatform && curPlatform.isThumbnail && curPlatform.isThumbnail(media)) {
+                return;
+            }
+            if (media.tagName.toLowerCase() === 'img' && curPlatform && curPlatform.isPosterForVisibleVideo && curPlatform.isPosterForVisibleVideo(media)) {
                 return;
             }
             this._show(entry);
@@ -704,6 +718,10 @@ class OverlayManager {
             container.style.visibility = 'visible';
             container.style.opacity = '1';
             container.style.pointerEvents = 'auto';
+        } else {
+            container.style.visibility = 'hidden';
+            container.style.opacity = '0';
+            container.style.pointerEvents = 'none';
         }
 
         const corner = this.pickBestCorner(media, rect, container, entry.corner);

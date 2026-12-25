@@ -494,10 +494,12 @@
       <img id="imageViewer" alt="Instagram HD media" style="display: none;">
 
       <div id="errorPanel" class="error-panel">
-        <h3>Media preview could not load</h3>
+        <img id="errorPoster" alt="Reel preview" style="display: none; max-height: 220px; max-width: 100%; border-radius: 8px; object-fit: contain; border: 1px solid rgba(255,255,255,0.12);">
+        <h3 id="errorTitle">Could not load video directly</h3>
         <p id="errorMessage">Instagram CDN restricted inline playback for this link. You can still download the file or open the direct CDN link.</p>
         <div class="error-actions">
-          <button id="errorDlBtn" class="btn btn-primary">Download File</button>
+          <a id="errorOpenPostBtn" class="btn btn-primary" style="display: none;" target="_blank" rel="noopener noreferrer">Open Reel on Instagram</a>
+          <button id="errorDlBtn" class="btn btn-secondary">Download File</button>
           <a id="errorDirectLink" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">Open Direct Link</a>
         </div>
       </div>
